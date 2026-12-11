@@ -14,12 +14,13 @@ const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 const AUTOPILOT_COMPONENT: u8 = 1;
 
 /// Message id and rate in Hz of each telemetry stream we ask the vehicle for.
-const STREAMS: [(u32, f32); 5] = [
+const STREAMS: [(u32, f32); 6] = [
     (33, 4.0), // GLOBAL_POSITION_INT
     (30, 4.0), // ATTITUDE
     (74, 4.0), // VFR_HUD
     (1, 1.0),  // SYS_STATUS
     (24, 1.0), // GPS_RAW_INT
+    (42, 1.0), // MISSION_CURRENT
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,29 +36,48 @@ pub struct Tick {
     pub link: Option<LinkChange>,
 }
 
-#[derive(Debug, Default)]
-pub struct Session {
-    telemetry: Telemetry,
+struct SessionImpl {
+    telemetry: Box<dyn Telemetry>,
     next_heartbeat: Option<Instant>,
     link_was_ok: bool,
     streams_requested: bool,
 }
 
-impl Session {
-    pub fn telemetry(&self) -> &Telemetry {
-        &self.telemetry
-    }
+/// What the ground station sends, and when.
+pub trait Session {
+    fn telemetry(&self) -> &dyn Telemetry;
 
     /// A new connection: the vehicle may have restarted, so ask for the streams again.
-    pub fn reconnected(&mut self) {
+    fn reconnected(&mut self);
+
+    fn receive(&mut self, header: &MavHeader, message: &MavMessage, now: Instant);
+
+    fn tick(&mut self, now: Instant) -> Tick;
+}
+
+pub fn make_session(telemetry: Box<dyn Telemetry>) -> Box<dyn Session> {
+    Box::new(SessionImpl {
+        telemetry,
+        next_heartbeat: None,
+        link_was_ok: false,
+        streams_requested: false,
+    })
+}
+
+impl Session for SessionImpl {
+    fn telemetry(&self) -> &dyn Telemetry {
+        self.telemetry.as_ref()
+    }
+
+    fn reconnected(&mut self) {
         self.streams_requested = false;
     }
 
-    pub fn receive(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) {
+    fn receive(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) {
         self.telemetry.handle(header, message, now);
     }
 
-    pub fn tick(&mut self, now: Instant) -> Tick {
+    fn tick(&mut self, now: Instant) -> Tick {
         let mut tick = Tick::default();
 
         if self.next_heartbeat.is_none_or(|due| now >= due) {
@@ -113,6 +133,7 @@ fn stream_request(target_system: u8, message_id: u32, rate_hz: f32) -> MavMessag
 mod tests {
     use super::*;
     use crate::telemetry::LINK_TIMEOUT;
+    use crate::telemetry::make_telemetry;
     use crate::telemetry::tests::{from, heartbeat as vehicle_heartbeat};
     use mavlink::dialects::ardupilotmega::MavModeFlag;
 
@@ -123,7 +144,7 @@ mod tests {
             .count()
     }
 
-    fn hear_vehicle(session: &mut Session, now: Instant) {
+    fn hear_vehicle(session: &mut dyn Session, now: Instant) {
         session.receive(&from(1), &vehicle_heartbeat(MavModeFlag::empty()), now);
     }
 
@@ -137,7 +158,7 @@ mod tests {
 
     #[test]
     fn heartbeat_is_sent_once_a_second() {
-        let mut session = Session::default();
+        let mut session = make_session(make_telemetry());
         let start = Instant::now();
 
         assert_eq!(session.tick(start).send.len(), 1);
@@ -152,9 +173,9 @@ mod tests {
 
     #[test]
     fn streams_are_requested_once_when_the_vehicle_appears() {
-        let mut session = Session::default();
+        let mut session = make_session(make_telemetry());
         let start = Instant::now();
-        hear_vehicle(&mut session, start);
+        hear_vehicle(session.as_mut(), start);
 
         let first = session.tick(start);
         assert_eq!(first.link, Some(LinkChange::Up));
@@ -164,24 +185,24 @@ mod tests {
 
     #[test]
     fn streams_are_requested_again_after_the_link_returns() {
-        let mut session = Session::default();
+        let mut session = make_session(make_telemetry());
         let start = Instant::now();
-        hear_vehicle(&mut session, start);
+        hear_vehicle(session.as_mut(), start);
         session.tick(start);
 
         let silent = start + LINK_TIMEOUT + Duration::from_millis(1);
         assert_eq!(session.tick(silent).link, Some(LinkChange::Down));
 
         let back = silent + Duration::from_secs(1);
-        hear_vehicle(&mut session, back);
+        hear_vehicle(session.as_mut(), back);
         assert_eq!(stream_requests(&session.tick(back)), STREAMS.len());
     }
 
     #[test]
     fn streams_are_requested_again_after_reconnecting() {
-        let mut session = Session::default();
+        let mut session = make_session(make_telemetry());
         let start = Instant::now();
-        hear_vehicle(&mut session, start);
+        hear_vehicle(session.as_mut(), start);
         session.tick(start);
 
         session.reconnected();

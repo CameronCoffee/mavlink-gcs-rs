@@ -10,22 +10,37 @@ use mavlink::{MavHeader, MavlinkReader};
 const SYSTEM_ID: u32 = 255;
 const COMPONENT_ID: u8 = 190;
 
-pub struct Link<S> {
+struct LinkImpl<S> {
     reader: MavlinkReader<S>,
     sequence: u8,
 }
 
-impl<S: Read + Write> Link<S> {
-    pub fn new(stream: S) -> Self {
+/// MAVLink messages to and from the vehicle.
+pub trait Link {
+    /// The next message, or `None` if none is complete before the stream's read timeout.
+    /// A part-received message is kept for the next call. An error means the connection is gone.
+    fn receive(&mut self) -> io::Result<Option<(MavHeader, MavMessage)>>;
+
+    fn send(&mut self, message: &MavMessage) -> io::Result<()>;
+}
+
+pub fn make_link<'a>(stream: impl Read + Write + 'a) -> Box<dyn Link + 'a> {
+    Box::new(LinkImpl::new(stream))
+}
+
+impl<S: Read + Write> LinkImpl<S> {
+    fn new(stream: S) -> Self {
         Self {
             reader: MavlinkReader::new(stream),
             sequence: 0,
         }
     }
+}
 
+impl<S: Read + Write> Link for LinkImpl<S> {
     /// The next message, or `None` if none is complete before the stream's read timeout.
     /// A part-received message is kept for the next call. An error means the connection is gone.
-    pub fn receive(&mut self) -> io::Result<Option<(MavHeader, MavMessage)>> {
+    fn receive(&mut self) -> io::Result<Option<(MavHeader, MavMessage)>> {
         match self.reader.read_any_message::<MavMessage>() {
             Ok(received) => Ok(Some(received)),
             Err(MessageReadError::Io(error)) => match error.kind() {
@@ -39,7 +54,7 @@ impl<S: Read + Write> Link<S> {
         }
     }
 
-    pub fn send(&mut self, message: &MavMessage) -> io::Result<()> {
+    fn send(&mut self, message: &MavMessage) -> io::Result<()> {
         let header = MavHeader {
             system_id: SYSTEM_ID,
             component_id: COMPONENT_ID,
@@ -92,7 +107,7 @@ mod tests {
     }
 
     fn encoded_heartbeat() -> Vec<u8> {
-        let mut link = Link::new(FakeStream::default());
+        let mut link = LinkImpl::new(FakeStream::default());
         link.send(&MavMessage::HEARTBEAT(HEARTBEAT_DATA::default()))
             .expect("write to memory");
         link.reader.get_ref().written.clone()
@@ -102,7 +117,7 @@ mod tests {
     fn a_message_split_by_a_timeout_arrives_once() {
         let bytes = encoded_heartbeat();
         let (first, rest) = bytes.split_at(5);
-        let mut link = Link::new(FakeStream {
+        let mut link = LinkImpl::new(FakeStream {
             chunks: [Some(first.to_vec()), None, Some(rest.to_vec()), None].into(),
             ..Default::default()
         });
@@ -116,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_closed_stream_is_an_error() {
-        let mut link = Link::new(FakeStream::default());
+        let mut link = LinkImpl::new(FakeStream::default());
         assert!(link.receive().is_err());
     }
 
@@ -139,7 +154,7 @@ mod tests {
         let mut checked = frame[1..].to_vec();
         checked.push(HEARTBEAT_CRC_EXTRA);
         frame.extend(checksum(&checked).to_le_bytes());
-        let mut link = Link::new(FakeStream {
+        let mut link = LinkImpl::new(FakeStream {
             chunks: [Some(frame), Some(encoded_heartbeat())].into(),
             ..Default::default()
         });

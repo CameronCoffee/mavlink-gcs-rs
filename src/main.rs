@@ -7,10 +7,14 @@ use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mavlink_gcs::command::CommandClient;
+use mavlink_gcs::command::make_command_client;
 use mavlink_gcs::console::{parse_args, spawn_input};
-use mavlink_gcs::session::Session;
-use mavlink_gcs::station::{abandon, run};
+use mavlink_gcs::link::make_link;
+use mavlink_gcs::mission::make_mission_client;
+use mavlink_gcs::movement::make_movement_client;
+use mavlink_gcs::session::make_session;
+use mavlink_gcs::station::{Parts, abandon, run};
+use mavlink_gcs::telemetry::make_telemetry;
 
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -25,8 +29,12 @@ fn main() -> io::Result<()> {
     };
 
     // The session outlives any one connection. Ctrl-C ends the program.
-    let mut session = Session::default();
-    let mut command_client = CommandClient::default();
+    let mut parts = Parts {
+        session: make_session(make_telemetry()),
+        commands: make_command_client(),
+        missions: make_mission_client(),
+        movement: make_movement_client(),
+    };
     let input = spawn_input(BufReader::new(io::stdin()));
     let mut out = io::stdout();
 
@@ -34,9 +42,8 @@ fn main() -> io::Result<()> {
         println!("connecting to {host}:{port} ...");
         let served = connect(&host, port).and_then(|stream| {
             run(
-                stream,
-                &mut session,
-                &mut command_client,
+                make_link(stream).as_mut(),
+                &mut parts,
                 &input,
                 Instant::now,
                 &mut out,
@@ -44,7 +51,7 @@ fn main() -> io::Result<()> {
         });
         if let Err(error) = served {
             println!("{error}; retrying in {} s", RETRY_DELAY.as_secs());
-            abandon(&mut command_client, &mut out)?;
+            abandon(&mut parts, &mut out)?;
         }
         thread::sleep(RETRY_DELAY);
         while input.try_recv().is_ok() {} // drop anything typed while disconnected

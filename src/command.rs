@@ -96,6 +96,51 @@ impl Command {
         }
     }
 
+    /// MAV_CMD_DO_CHANGE_SPEED: ground speed (param1 = 1), throttle unchanged (param3 = -1).
+    pub fn change_speed(metres_per_second: f32) -> Self {
+        Command {
+            id: MavCmd::MAV_CMD_DO_CHANGE_SPEED,
+            params: [1.0, metres_per_second, -1.0, 0.0, 0.0, 0.0, 0.0],
+            label: format!("speed {metres_per_second} m/s"),
+        }
+    }
+
+    /// MAV_CMD_CONDITION_YAW to a compass heading (param4 = 0: absolute).
+    pub fn yaw(heading_deg: f32) -> Self {
+        Command {
+            id: MavCmd::MAV_CMD_CONDITION_YAW,
+            params: [heading_deg, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            label: format!("yaw to {heading_deg} deg"),
+        }
+    }
+
+    /// MAV_CMD_DO_PAUSE_CONTINUE with param1 = 0.
+    pub fn pause() -> Self {
+        Command {
+            id: MavCmd::MAV_CMD_DO_PAUSE_CONTINUE,
+            params: [0.0; 7],
+            label: "pause".to_string(),
+        }
+    }
+
+    /// MAV_CMD_DO_PAUSE_CONTINUE with param1 = 1.
+    pub fn resume() -> Self {
+        Command {
+            id: MavCmd::MAV_CMD_DO_PAUSE_CONTINUE,
+            params: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            label: "resume".to_string(),
+        }
+    }
+
+    /// MAV_CMD_DO_SET_HOME with param1 = 1: home becomes where the vehicle is now.
+    pub fn set_home() -> Self {
+        Command {
+            id: MavCmd::MAV_CMD_DO_SET_HOME,
+            params: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            label: "set home".to_string(),
+        }
+    }
+
     /// MAV_CMD_MISSION_START with all parameters 0. Label "mission start".
     pub fn mission_start() -> Self {
         Command {
@@ -151,7 +196,7 @@ pub struct Output {
 }
 
 #[derive(Debug, Default)]
-pub struct CommandClient {
+struct CommandClientImpl {
     // flight at the front, is one way. Each needs to know which sequence it belongs to.
     queue_: VecDeque<PendingCommand>,
     next_sequence_: u64,
@@ -166,7 +211,121 @@ struct PendingCommand {
     deadline: Instant, // when to resend or give up
 }
 
-impl CommandClient {
+/// Sends commands one at a time and tracks each until it ends.
+pub trait CommandClient {
+    /// Queues one command, and sends it now if nothing is in flight.
+    fn submit(&mut self, target: Target, command: Command, now: Instant) -> Output;
+
+    /// Queues steps that depend on each other. An empty list does nothing.
+    fn submit_sequence(&mut self, target: Target, steps: Vec<Command>, now: Instant) -> Output;
+
+    /// Feed every received message. A matching COMMAND_ACK finishes the command in flight, and
+    /// the next queued one is sent.
+    fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) -> Output;
+
+    /// Call regularly: resends or times out the command in flight.
+    fn tick(&mut self, now: Instant) -> Output;
+
+    /// Ends everything, in flight and queued, as `Cancelled`.
+    fn cancel_all(&mut self) -> Output;
+
+    /// Commands in flight or queued.
+    fn pending(&self) -> usize;
+}
+
+pub fn make_command_client() -> Box<dyn CommandClient> {
+    Box::new(CommandClientImpl::default())
+}
+
+impl CommandClient for CommandClientImpl {
+    fn submit(&mut self, target: Target, command: Command, now: Instant) -> Output {
+        self.submit_sequence(target, vec![command], now)
+    }
+
+    fn submit_sequence(&mut self, target: Target, steps: Vec<Command>, now: Instant) -> Output {
+        if steps.is_empty() {
+            return Output::default();
+        }
+        let was_idle = self.queue_.is_empty();
+        let sequence = self.next_sequence_;
+        self.next_sequence_ += 1;
+        for step in steps {
+            self.queue_.push_back(PendingCommand {
+                target,
+                command: step,
+                sequence,
+                attempts: 0,
+                deadline: now,
+            });
+        }
+        if was_idle {
+            return self.transmit(now);
+        }
+        Output::default()
+    }
+
+    fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) -> Output {
+        let MavMessage::COMMAND_ACK(ack) = message else {
+            return Output::default();
+        };
+
+        let Some(front) = self.queue_.front() else {
+            return Output::default();
+        };
+
+        if ack.command != front.command.id || header.system_id != u32::from(front.target.system) {
+            return Output::default(); // not the ACK we're waiting for
+        }
+
+        if ack.result == MavResult::MAV_RESULT_IN_PROGRESS {
+            self.queue_[0].deadline = now + IN_PROGRESS_TIMEOUT;
+            return Output::default();
+        }
+
+        let outcome = match ack.result {
+            MavResult::MAV_RESULT_ACCEPTED => Outcome::Accepted,
+            MavResult::MAV_RESULT_DENIED => Outcome::Denied,
+            MavResult::MAV_RESULT_TEMPORARILY_REJECTED => Outcome::TemporarilyRejected,
+            MavResult::MAV_RESULT_UNSUPPORTED => Outcome::Unsupported,
+            MavResult::MAV_RESULT_FAILED => Outcome::Failed,
+            MavResult::MAV_RESULT_CANCELLED => Outcome::Cancelled,
+            _ => Outcome::Failed,
+        };
+        self.finish(outcome, now)
+    }
+
+    fn tick(&mut self, now: Instant) -> Output {
+        let Some(front) = self.queue_.front() else {
+            return Output::default();
+        };
+
+        if now < front.deadline {
+            return Output::default();
+        }
+        if front.attempts < MAX_ATTEMPTS {
+            return self.transmit(now);
+        }
+        self.finish(Outcome::TimedOut, now)
+    }
+
+    fn cancel_all(&mut self) -> Output {
+        let mut output = Output::default();
+        while let Some(step) = self.queue_.pop_front() {
+            output.done.push(Report {
+                command: step.command,
+                outcome: Outcome::Cancelled,
+                attempts: step.attempts,
+            });
+        }
+        output
+    }
+
+    fn pending(&self) -> usize {
+        self.queue_.len()
+    }
+}
+
+impl CommandClientImpl {
     /// Sends the command at the front of the queue, if there is one.
     fn transmit(&mut self, now: Instant) -> Output {
         let Some(pending) = self.queue_.front_mut() else {
@@ -192,34 +351,6 @@ impl CommandClient {
             send: vec![message],
             done: Vec::new(),
         }
-    }
-
-    /// Queues one command, and sends it now if nothing is in flight.
-    pub fn submit(&mut self, target: Target, command: Command, now: Instant) -> Output {
-        self.submit_sequence(target, vec![command], now)
-    }
-
-    /// Queues steps that depend on each other. An empty list does nothing.
-    pub fn submit_sequence(&mut self, target: Target, steps: Vec<Command>, now: Instant) -> Output {
-        if steps.is_empty() {
-            return Output::default();
-        }
-        let was_idle = self.queue_.is_empty();
-        let sequence = self.next_sequence_;
-        self.next_sequence_ += 1;
-        for step in steps {
-            self.queue_.push_back(PendingCommand {
-                target,
-                command: step,
-                sequence,
-                attempts: 0,
-                deadline: now,
-            });
-        }
-        if was_idle {
-            return self.transmit(now);
-        }
-        Output::default()
     }
 
     /// Ends the command at the front of the queue and sends the next one.
@@ -254,71 +385,6 @@ impl CommandClient {
         output.done = done;
         output
     }
-
-    /// Feed every received message. A matching COMMAND_ACK finishes the command in flight, and
-    /// the next queued one is sent.
-    pub fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) -> Output {
-        let MavMessage::COMMAND_ACK(ack) = message else {
-            return Output::default();
-        };
-
-        let Some(front) = self.queue_.front() else {
-            return Output::default();
-        };
-
-        if ack.command != front.command.id || header.system_id != u32::from(front.target.system) {
-            return Output::default(); // not the ACK we're waiting for
-        }
-
-        if ack.result == MavResult::MAV_RESULT_IN_PROGRESS {
-            self.queue_[0].deadline = now + IN_PROGRESS_TIMEOUT;
-            return Output::default();
-        }
-
-        let outcome = match ack.result {
-            MavResult::MAV_RESULT_ACCEPTED => Outcome::Accepted,
-            MavResult::MAV_RESULT_DENIED => Outcome::Denied,
-            MavResult::MAV_RESULT_TEMPORARILY_REJECTED => Outcome::TemporarilyRejected,
-            MavResult::MAV_RESULT_UNSUPPORTED => Outcome::Unsupported,
-            MavResult::MAV_RESULT_FAILED => Outcome::Failed,
-            MavResult::MAV_RESULT_CANCELLED => Outcome::Cancelled,
-            _ => Outcome::Failed,
-        };
-        self.finish(outcome, now)
-    }
-
-    /// Call regularly: resends or times out the command in flight.
-    pub fn tick(&mut self, now: Instant) -> Output {
-        let Some(front) = self.queue_.front() else {
-            return Output::default();
-        };
-
-        if now < front.deadline {
-            return Output::default();
-        }
-        if front.attempts < MAX_ATTEMPTS {
-            return self.transmit(now);
-        }
-        self.finish(Outcome::TimedOut, now)
-    }
-
-    /// Ends everything, in flight and queued, as `Cancelled`.
-    pub fn cancel_all(&mut self) -> Output {
-        let mut output = Output::default();
-        while let Some(step) = self.queue_.pop_front() {
-            output.done.push(Report {
-                command: step.command,
-                outcome: Outcome::Cancelled,
-                attempts: step.attempts,
-            });
-        }
-        output
-    }
-
-    /// Commands in flight or queued.
-    pub fn pending(&self) -> usize {
-        self.queue_.len()
-    }
 }
 
 #[cfg(test)]
@@ -339,7 +405,7 @@ mod tests {
 
     /// Drives a client with a fake clock, and records what it sends and reports.
     struct Harness {
-        client: CommandClient,
+        client: CommandClientImpl,
         start: Instant,
         now: Instant,
         sent: Vec<COMMAND_LONG_DATA>,
@@ -350,7 +416,7 @@ mod tests {
         fn new() -> Self {
             let start = Instant::now();
             Self {
-                client: CommandClient::default(),
+                client: CommandClientImpl::default(),
                 start,
                 now: start,
                 sent: Vec::new(),
@@ -643,6 +709,21 @@ mod tests {
     }
 
     #[test]
+    fn flight_adjustments_set_their_parameters() {
+        let speed = Command::change_speed(3.0);
+        assert_eq!(speed.id, MavCmd::MAV_CMD_DO_CHANGE_SPEED);
+        assert_eq!(speed.params[..3], [1.0, 3.0, -1.0]);
+        let yaw = Command::yaw(90.0);
+        assert_eq!(yaw.id, MavCmd::MAV_CMD_CONDITION_YAW);
+        assert_eq!(yaw.params[0], 90.0);
+        assert_eq!(Command::pause().id, MavCmd::MAV_CMD_DO_PAUSE_CONTINUE);
+        assert_eq!(Command::pause().params[0], 0.0);
+        assert_eq!(Command::resume().params[0], 1.0);
+        assert_eq!(Command::set_home().id, MavCmd::MAV_CMD_DO_SET_HOME);
+        assert_eq!(Command::set_home().params[0], 1.0);
+    }
+
+    #[test]
     fn every_outcome_has_its_own_text() {
         assert_eq!(Outcome::Denied.to_string(), "denied");
         assert_eq!(Outcome::Unsupported.to_string(), "unsupported");
@@ -652,13 +733,13 @@ mod tests {
 
     #[test]
     fn an_idle_client_does_nothing_on_a_tick() {
-        let output = CommandClient::default().tick(Instant::now());
+        let output = CommandClientImpl::default().tick(Instant::now());
         assert!(output.send.is_empty() && output.done.is_empty());
     }
 
     #[test]
     fn an_unexpected_result_counts_as_failed() {
-        let mut client = CommandClient::default();
+        let mut client = CommandClientImpl::default();
         let now = Instant::now();
         client.submit(VEHICLE, Command::arm(), now);
         let header = MavHeader {

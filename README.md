@@ -25,8 +25,20 @@ that is not accepted.
 | `guided` | switch to GUIDED mode |
 | `arm` | arm the motors |
 | `takeoff 10` | take off to 10 m |
-| `land` | land |
+| `land` / `rtl` | land here, or return to launch |
+| `loiter`, `brake`, `stabilize`, `althold`, `poshold`, `circle`, `auto` | switch mode |
+| `mode <name>` | switch to any named mode |
+| `speed 3` / `yaw 90` | set ground speed (m/s) or heading (degrees) |
+| `pause` / `resume` | pause or continue in GUIDED or AUTO |
+| `sethome` | home becomes the current position |
+| `goto <lat> <lon> [height]` | fly to a point within 500 m (GUIDED, airborne) |
+| `move east 3 5` | fly a direction at 3 m/s for 5 s (default 5, at most 30) |
+| `stop` | stop moving |
+| `help` | list the commands |
 | `disarm` | disarm the motors |
+| `mission square [side] [alt]` | upload a square mission around the vehicle (default 40 m, 15 m), then read it back and compare |
+| `mission show` | download and list the vehicle's mission |
+| `mission fly` | GUIDED and arm if needed, then AUTO and start the mission |
 
 The program assumes an ArduPilot copter.
 
@@ -49,13 +61,15 @@ Wait for `LINK OK` and a 3D GPS fix, then type `guided`, `arm` and `takeoff 10`.
 ## Known limitations
 
 - a line typed during a slow connection attempt is held, and runs once connected
-- no missions, submarine support or graphical interface yet
+- no submarine support or graphical interface yet
 
 ## Layout
 
 | File | Role |
 |------|------|
 | `src/command.rs` | the command protocol: queue, acknowledgements, resends, timeouts (no I/O, time passed in) |
+| `src/mission.rs` | the mission protocol and the square mission (no I/O, time passed in) |
+| `src/movement.rs` | go-to and velocity control, with distance, height and time limits |
 | `src/telemetry.rs` | applies messages to the vehicle state, tracks link health (no I/O, time passed in) |
 | `src/session.rs` | what to send and when: heartbeat and stream requests (no I/O, time passed in) |
 | `src/link.rs` | MAVLink framing over any byte stream, using the [`mavlink`](https://crates.io/crates/mavlink) crate |
