@@ -1,0 +1,68 @@
+# mavlink-gcs-rs
+
+A Rust ground control station that talks [MAVLink](https://mavlink.io) to a drone autopilot. It is
+a work in progress, porting part of the C++20 [mavlink-gcs](https://github.com/CameronCoffee/mavlink-gcs),
+and is built with Claude Code.
+
+## What works
+
+- connects over TCP, reconnects if the connection drops
+- sends a ground station heartbeat once a second
+- locks onto the first autopilot heartbeat and ignores other systems
+- requests telemetry streams, and requests them again after link loss or reconnection
+- shows mode, armed state, position, attitude, speed, battery and GPS once a second
+- reports `LINK LOST` after 3 s without a vehicle heartbeat
+- takes typed commands and reports how each one ended
+
+The command protocol sends one command at a time and waits for its acknowledgement. It resends if
+none arrives, and gives up after three attempts. Steps submitted as a sequence stop at the first one
+that is not accepted.
+
+## Commands
+
+| Type | Does |
+|------|------|
+| `guided` | switch to GUIDED mode |
+| `arm` | arm the motors |
+| `takeoff 10` | take off to 10 m |
+| `land` | land |
+| `disarm` | disarm the motors |
+
+The program assumes an ArduPilot copter.
+
+## Run it
+
+Needs Docker only. The simulator is ArduPilot SITL (software in the loop).
+
+```
+docker compose up -d --build sitl                               # first build takes a few minutes
+docker compose run --rm dev cargo test
+docker compose run --rm dev cargo run -- sitl 5760              # Ctrl-C to stop
+docker compose down
+```
+
+The simulator waits for a client on port 5760 before it starts running. It uses the same ports as
+the C++ project's simulator, so stop that one first.
+
+Wait for `LINK OK` and a 3D GPS fix, then type `guided`, `arm` and `takeoff 10`.
+
+## Known limitations
+
+- a line typed during a slow connection attempt is held, and runs once connected
+- no missions, submarine support or graphical interface yet
+
+## Layout
+
+| File | Role |
+|------|------|
+| `src/command.rs` | the command protocol: queue, acknowledgements, resends, timeouts (no I/O, time passed in) |
+| `src/telemetry.rs` | applies messages to the vehicle state, tracks link health (no I/O, time passed in) |
+| `src/session.rs` | what to send and when: heartbeat and stream requests (no I/O, time passed in) |
+| `src/link.rs` | MAVLink framing over any byte stream, using the [`mavlink`](https://crates.io/crates/mavlink) crate |
+| `src/station.rs` | serves one connection, joining the parts above (stream, clock, input and output passed in) |
+| `src/console.rs` | arguments, typed commands and the status line |
+| `src/main.rs` | TCP connection, keyboard, clock and the retry loop |
+
+## License
+
+[MIT](LICENSE).

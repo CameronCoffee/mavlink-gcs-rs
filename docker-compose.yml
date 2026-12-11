@@ -1,0 +1,32 @@
+services:
+  # ArduPilot simulator. Uses the same image and ports as the C++ mavlink-gcs project, so run
+  # only one of the two simulators at a time.
+  sitl:
+    build:
+      context: ./sim
+      dockerfile: copter.Dockerfile
+    image: mavlink-gcs/ardupilot-sitl:copter-4.5
+    # Localhost only: MAVLink is unauthenticated and unencrypted by default.
+    ports:
+      - "127.0.0.1:5760:5760"
+      - "127.0.0.1:5762:5762"
+
+  # Rust build/run environment: "docker compose run --rm dev cargo test"
+  dev:
+    build:
+      context: ./docker
+      dockerfile: dev.Dockerfile
+    image: mavlink-gcs-rs/dev
+    profiles: ["dev"]
+    init: true                  # forwards Ctrl-C to the ground station
+    environment:
+      CARGO_TARGET_DIR: /target
+    volumes:
+      - ./:/src
+      - cargo_registry:/usr/local/cargo/registry
+      - target:/target
+    working_dir: /src
+
+volumes:
+  cargo_registry:
+  target:
