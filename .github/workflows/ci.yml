@@ -15,3 +15,5 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --all-targets --locked -- -D warnings
       - run: cargo +stable test --locked
+      - run: cargo +stable clippy --all-targets --locked --features gui -- -D warnings
+      - run: cargo +stable test --locked --features gui

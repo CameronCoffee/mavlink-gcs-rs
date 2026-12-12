@@ -15,8 +15,10 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
+use crate::telemetry::copter_mode_name;
 use mavlink::MavHeader;
 use mavlink::dialects::ardupilotmega::{
     COMMAND_LONG_DATA, MavCmd, MavMessage, MavModeFlag, MavResult,
@@ -33,16 +35,28 @@ pub struct Target {
     pub component: u8,
 }
 
-/// A COMMAND_LONG to send: command id, its 7 parameters, and a label for logs.
+/// The range each numeric command accepts.
+pub const TAKEOFF_ALTITUDE_M: RangeInclusive<f32> = 1.0..=100.0;
+pub const SPEED_MPS: RangeInclusive<f32> = 0.5..=20.0;
+pub const HEADING_DEG: RangeInclusive<f32> = 0.0..=360.0;
+
+/// A command for the vehicle. It can only be made by one of the functions here, so its label always
+/// says what is sent and its values are always in range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Command {
-    pub id: MavCmd,
+    /// Sent as a COMMAND_LONG.
+    id: MavCmd,
     /// `params[0]` is MAVLink's param1.
-    pub params: [f32; 7],
-    pub label: String,
+    params: [f32; 7],
+    label: String,
 }
 
 impl Command {
+    /// What to call the command in a log, such as "takeoff to 10 m".
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
     /// MAV_CMD_COMPONENT_ARM_DISARM with param1 = 1. Label "arm".
     pub fn arm() -> Self {
         Command {
@@ -62,12 +76,13 @@ impl Command {
     }
 
     /// MAV_CMD_NAV_TAKEOFF with param7 = altitude. Label like "takeoff to 10 m".
-    pub fn takeoff(altitude_m: f32) -> Self {
-        Command {
+    /// `None` outside [`TAKEOFF_ALTITUDE_M`].
+    pub fn takeoff(altitude_m: f32) -> Option<Self> {
+        TAKEOFF_ALTITUDE_M.contains(&altitude_m).then(|| Command {
             id: MavCmd::MAV_CMD_NAV_TAKEOFF,
             params: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, altitude_m],
             label: format!("takeoff to {altitude_m} m"),
-        }
+        })
     }
 
     pub fn land() -> Self {
@@ -80,7 +95,7 @@ impl Command {
 
     /// MAV_CMD_DO_SET_MODE: param1 = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, param2 = the mode.
     /// Label like "mode GUIDED".
-    pub fn set_mode(custom_mode: u32, name: &str) -> Self {
+    pub fn set_mode(custom_mode: u32) -> Self {
         Command {
             id: MavCmd::MAV_CMD_DO_SET_MODE,
             params: [
@@ -92,26 +107,28 @@ impl Command {
                 0.0,
                 0.0,
             ],
-            label: format!("mode {name}"),
+            label: format!("mode {}", copter_mode_name(custom_mode)),
         }
     }
 
     /// MAV_CMD_DO_CHANGE_SPEED: ground speed (param1 = 1), throttle unchanged (param3 = -1).
-    pub fn change_speed(metres_per_second: f32) -> Self {
-        Command {
+    /// `None` outside [`SPEED_MPS`].
+    pub fn change_speed(metres_per_second: f32) -> Option<Self> {
+        SPEED_MPS.contains(&metres_per_second).then(|| Command {
             id: MavCmd::MAV_CMD_DO_CHANGE_SPEED,
             params: [1.0, metres_per_second, -1.0, 0.0, 0.0, 0.0, 0.0],
             label: format!("speed {metres_per_second} m/s"),
-        }
+        })
     }
 
     /// MAV_CMD_CONDITION_YAW to a compass heading (param4 = 0: absolute).
-    pub fn yaw(heading_deg: f32) -> Self {
-        Command {
+    /// `None` outside [`HEADING_DEG`].
+    pub fn yaw(heading_deg: f32) -> Option<Self> {
+        HEADING_DEG.contains(&heading_deg).then(|| Command {
             id: MavCmd::MAV_CMD_CONDITION_YAW,
             params: [heading_deg, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             label: format!("yaw to {heading_deg} deg"),
-        }
+        })
     }
 
     /// MAV_CMD_DO_PAUSE_CONTINUE with param1 = 0.
@@ -475,7 +492,23 @@ mod tests {
     }
 
     fn guided() -> Command {
-        Command::set_mode(4, "GUIDED")
+        Command::set_mode(4)
+    }
+
+    #[test]
+    fn values_out_of_range_make_no_command() {
+        for bad in [-500.0, 0.9, 100.1, f32::NAN, f32::INFINITY] {
+            assert_eq!(Command::takeoff(bad), None, "takeoff {bad}");
+        }
+        for bad in [0.4, 20.1, f32::NAN] {
+            assert_eq!(Command::change_speed(bad), None, "speed {bad}");
+        }
+        for bad in [-1.0, 360.1, f32::NAN] {
+            assert_eq!(Command::yaw(bad), None, "yaw {bad}");
+        }
+        assert!(Command::takeoff(*TAKEOFF_ALTITUDE_M.start()).is_some());
+        assert!(Command::change_speed(*SPEED_MPS.end()).is_some());
+        assert!(Command::yaw(*HEADING_DEG.end()).is_some());
     }
 
     #[test]
@@ -484,12 +517,12 @@ mod tests {
         assert_eq!(Command::arm().params[0], 1.0);
         assert_eq!(Command::disarm().params[0], 0.0);
 
-        let takeoff = Command::takeoff(15.0);
+        let takeoff = Command::takeoff(15.0).expect("in range");
         assert_eq!(takeoff.id, TAKEOFF);
         assert_eq!(takeoff.params[6], 15.0);
         assert_eq!(takeoff.label, "takeoff to 15 m");
 
-        let mode = Command::set_mode(6, "RTL");
+        let mode = Command::set_mode(6);
         assert_eq!(mode.id, SET_MODE);
         let custom = MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED.bits();
         assert_eq!(mode.params[0], f32::from(custom));
@@ -585,7 +618,7 @@ mod tests {
     #[test]
     fn a_late_ack_after_a_resend_still_completes_the_command() {
         let mut test = Harness::new();
-        test.submit(Command::takeoff(10.0));
+        test.submit(Command::takeoff(10.0).expect("in range"));
         test.advance(1500);
         test.ack(TAKEOFF, ACCEPTED);
         assert_eq!(test.outcomes(), [Outcome::Accepted]);
@@ -622,7 +655,7 @@ mod tests {
         let mut test = Harness::new();
         test.submit(guided());
         test.submit(Command::arm());
-        test.submit(Command::takeoff(10.0));
+        test.submit(Command::takeoff(10.0).expect("in range"));
         assert_eq!(test.sent_ids(), [SET_MODE]);
 
         test.ack(SET_MODE, ACCEPTED);
@@ -635,7 +668,11 @@ mod tests {
     #[test]
     fn a_sequence_runs_each_step_after_the_previous_is_accepted() {
         let mut test = Harness::new();
-        test.submit_sequence(vec![guided(), Command::arm(), Command::takeoff(10.0)]);
+        test.submit_sequence(vec![
+            guided(),
+            Command::arm(),
+            Command::takeoff(10.0).expect("in range"),
+        ]);
         assert_eq!(test.sent_ids(), [SET_MODE]);
 
         test.ack(SET_MODE, ACCEPTED);
@@ -649,7 +686,11 @@ mod tests {
     #[test]
     fn a_failed_step_cancels_the_rest_of_its_sequence_unsent() {
         let mut test = Harness::new();
-        test.submit_sequence(vec![guided(), Command::arm(), Command::takeoff(10.0)]);
+        test.submit_sequence(vec![
+            guided(),
+            Command::arm(),
+            Command::takeoff(10.0).expect("in range"),
+        ]);
         test.ack(SET_MODE, MavResult::MAV_RESULT_DENIED);
 
         assert_eq!(test.sent_ids(), [SET_MODE], "arm must never be sent");
@@ -677,7 +718,7 @@ mod tests {
     fn a_failure_does_not_cancel_commands_submitted_separately() {
         let mut test = Harness::new();
         test.submit_sequence(vec![guided(), Command::arm()]);
-        test.submit(Command::set_mode(5, "LOITER"));
+        test.submit(Command::set_mode(5));
         test.ack(SET_MODE, MavResult::MAV_RESULT_FAILED);
 
         assert_eq!(test.outcomes(), [Outcome::Failed, Outcome::Cancelled]);
@@ -690,7 +731,7 @@ mod tests {
     fn cancel_all_stops_every_sequence() {
         let mut test = Harness::new();
         test.submit_sequence(vec![guided(), Command::arm()]);
-        test.submit(Command::set_mode(5, "LOITER"));
+        test.submit(Command::set_mode(5));
         let output = test.client.cancel_all();
         test.record(output);
 
@@ -710,10 +751,10 @@ mod tests {
 
     #[test]
     fn flight_adjustments_set_their_parameters() {
-        let speed = Command::change_speed(3.0);
+        let speed = Command::change_speed(3.0).expect("in range");
         assert_eq!(speed.id, MavCmd::MAV_CMD_DO_CHANGE_SPEED);
         assert_eq!(speed.params[..3], [1.0, 3.0, -1.0]);
-        let yaw = Command::yaw(90.0);
+        let yaw = Command::yaw(90.0).expect("in range");
         assert_eq!(yaw.id, MavCmd::MAV_CMD_CONDITION_YAW);
         assert_eq!(yaw.params[0], 90.0);
         assert_eq!(Command::pause().id, MavCmd::MAV_CMD_DO_PAUSE_CONTINUE);

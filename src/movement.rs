@@ -3,6 +3,7 @@
 //! Neither message is acknowledged. A go-to is sent once. A velocity must be resent, because
 //! ArduPilot stops the vehicle if it stops hearing it, and it ends with a velocity of zero.
 
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use mavlink::dialects::ardupilotmega::{
@@ -17,6 +18,9 @@ const RESEND_PERIOD: Duration = Duration::from_millis(500);
 pub const MAX_GOTO_M: f64 = 500.0;
 pub const MIN_HEIGHT_M: f32 = 2.0;
 pub const MAX_HEIGHT_M: f32 = 100.0;
+/// The speeds and durations a move accepts.
+pub const MOVE_SPEED_MPS: RangeInclusive<f32> = 0.5..=10.0;
+pub const MOVE_SECONDS: RangeInclusive<f32> = 1.0..=30.0;
 const GUIDED: u32 = 4;
 
 /// Ignore everything but velocity, and everything but position.
@@ -119,7 +123,8 @@ impl MovementClient for MovementClientImpl {
                     (position.latitude_deg, position.longitude_deg),
                     (latitude_deg, longitude_deg),
                 );
-                if away > MAX_GOTO_M {
+                // A position that isn't a number gives a distance that isn't one either.
+                if away.is_nan() || away > MAX_GOTO_M {
                     return Err(format!(
                         "that is {away:.0} m away; the limit is {MAX_GOTO_M} m"
                     ));
@@ -133,6 +138,20 @@ impl MovementClient for MovementClientImpl {
                 metres_per_second: speed,
                 seconds,
             } => {
+                if !MOVE_SPEED_MPS.contains(&speed) {
+                    return Err(format!(
+                        "speed must be {}-{} m/s",
+                        MOVE_SPEED_MPS.start(),
+                        MOVE_SPEED_MPS.end()
+                    ));
+                }
+                if !MOVE_SECONDS.contains(&seconds) {
+                    return Err(format!(
+                        "time must be {}-{} s",
+                        MOVE_SECONDS.start(),
+                        MOVE_SECONDS.end()
+                    ));
+                }
                 let north_east_down = match direction {
                     Direction::North => [speed, 0.0, 0.0],
                     Direction::South => [-speed, 0.0, 0.0],
@@ -367,6 +386,45 @@ mod tests {
             };
             let sent = client.start(movement, VEHICLE, &flying(10.0), Instant::now());
             assert_eq!(velocity_of(&sent.expect("allowed")), expected);
+        }
+    }
+
+    #[test]
+    fn a_move_out_of_range_is_refused_and_starts_nothing() {
+        for (metres_per_second, seconds) in [
+            (0.4, 5.0),
+            (10.1, 5.0),
+            (-3.0, 5.0),
+            (f32::NAN, 5.0),
+            (3.0, 0.5),
+            (3.0, 31.0),
+            (3.0, -1.0),
+            (3.0, f32::NAN),
+            (3.0, f32::INFINITY),
+        ] {
+            let movement = Movement::Move {
+                direction: Direction::North,
+                metres_per_second,
+                seconds,
+            };
+            let mut client = make_movement_client();
+            let result = client.start(movement, VEHICLE, &flying(10.0), Instant::now());
+            assert!(result.is_err(), "{metres_per_second} m/s for {seconds} s");
+            assert!(!client.moving());
+        }
+    }
+
+    #[test]
+    fn a_go_to_a_position_that_is_not_a_number_is_refused() {
+        for (latitude_deg, longitude_deg) in [(f64::NAN, 144.97), (-37.85, f64::NAN)] {
+            let movement = Movement::GoTo {
+                latitude_deg,
+                longitude_deg,
+                height_m: None,
+            };
+            let result =
+                make_movement_client().start(movement, VEHICLE, &flying(10.0), Instant::now());
+            assert!(result.is_err(), "{latitude_deg}, {longitude_deg}");
         }
     }
 

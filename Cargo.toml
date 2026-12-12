@@ -7,3 +7,13 @@ publish = false
 
 [dependencies]
 mavlink = { version = "0.21", default-features = false, features = ["std", "dialect-ardupilotmega"] }
+eframe = { version = "0.38", optional = true }
+
+[features]
+# The egui window: build it with "cargo build --features gui".
+gui = ["dep:eframe"]
+
+[[bin]]
+name = "mavlink-gcs-gui"
+path = "src/bin/gui.rs"
+required-features = ["gui"]

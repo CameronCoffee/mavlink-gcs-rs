@@ -13,8 +13,10 @@ use crate::link::Link;
 use crate::mission::{self, MissionClient};
 use crate::movement::MovementClient;
 use crate::session::{LinkChange, Session};
+use crate::telemetry::VehicleState;
 
 const STATUS_PERIOD: Duration = Duration::from_secs(1);
+const PUBLISH_PERIOD: Duration = Duration::from_millis(100);
 const AUTOPILOT_COMPONENT: u8 = 1;
 
 /// The parts the station drives. They outlive any one connection.
@@ -23,7 +25,12 @@ pub struct Parts {
     pub commands: Box<dyn CommandClient>,
     pub missions: Box<dyn MissionClient>,
     pub movement: Box<dyn MovementClient>,
+    /// Told the latest vehicle state and whether the link is up, ten times a second, for a display
+    /// that wants more than the text status line.
+    pub on_state: Option<StateObserver>,
 }
+
+pub type StateObserver = Box<dyn FnMut(&VehicleState, bool)>;
 
 /// Runs until the connection fails, so it only ever returns an error. The link's stream should have a
 /// short read timeout, which sets how often timers and typed input are looked at.
@@ -40,6 +47,7 @@ pub fn run(
     let movement_client = parts.movement.as_mut();
     session.reconnected();
     let mut next_status = clock();
+    let mut next_publish = next_status;
 
     loop {
         if let Some((header, message)) = link.receive()? {
@@ -132,9 +140,17 @@ pub fn run(
                 component: AUTOPILOT_COMPONENT,
             };
             movement_client.cancel();
-            writeln!(out, "sending {}", command.label)?;
+            writeln!(out, "sending {}", command.label())?;
             let output = command_client.submit(target, command, now);
             apply(output, link, out)?;
+        }
+
+        if now >= next_publish {
+            next_publish = now + PUBLISH_PERIOD;
+            let link_ok = session.telemetry().link_ok(now);
+            if let Some(observer) = parts.on_state.as_mut() {
+                observer(session.telemetry().state(), link_ok);
+            }
         }
 
         if now >= next_status {
@@ -223,7 +239,7 @@ fn apply(output: Output, link: &mut dyn Link, out: &mut impl Write) -> io::Resul
 
 fn report(output: &Output, out: &mut impl Write) -> io::Result<()> {
     for report in &output.done {
-        writeln!(out, "{}: {}", report.command.label, report.outcome)?;
+        writeln!(out, "{}: {}", report.command.label(), report.outcome)?;
     }
     Ok(())
 }
@@ -234,7 +250,7 @@ mod tests {
     use crate::command::ACK_TIMEOUT;
     use crate::command::make_command_client;
     use crate::link::make_link;
-    use crate::mission::make_mission_client;
+    use crate::mission::{Event, MissionItem, make_mission_client};
     use crate::movement::make_movement_client;
     use crate::session::make_session;
     use crate::telemetry::LINK_TIMEOUT;
@@ -243,9 +259,10 @@ mod tests {
     use mavlink::dialects::ardupilotmega::{
         COMMAND_ACK_DATA, HEARTBEAT_DATA, MavAutopilot, MavCmd, MavMessage, MavModeFlag, MavResult,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::io::Read;
+    use std::rc::Rc;
     use std::sync::mpsc;
 
     /// What the next read does.
@@ -311,12 +328,50 @@ mod tests {
         parts: Parts,
     }
 
+    /// Stands in for the mission client: answers the first message it is given with `on_message`.
+    struct FakeMissionClient {
+        on_message: Option<mission::Output>,
+    }
+
+    impl MissionClient for FakeMissionClient {
+        fn busy(&self) -> bool {
+            false
+        }
+
+        fn upload(&mut self, _: Target, _: Vec<MissionItem>, _: Instant) -> mission::Output {
+            mission::Output::default()
+        }
+
+        fn download(&mut self, _: Target, _: Instant) -> mission::Output {
+            mission::Output::default()
+        }
+
+        fn handle(&mut self, _: &MavHeader, _: &MavMessage, _: Instant) -> mission::Output {
+            self.on_message.take().unwrap_or_default()
+        }
+
+        fn tick(&mut self, _: Instant) -> mission::Output {
+            mission::Output::default()
+        }
+
+        fn cancel(&mut self) -> mission::Output {
+            mission::Output::default()
+        }
+    }
+
+    fn make_fake_mission_client(on_message: mission::Output) -> Box<dyn MissionClient> {
+        Box::new(FakeMissionClient {
+            on_message: Some(on_message),
+        })
+    }
+
     fn parts() -> Parts {
         Parts {
             session: make_session(make_telemetry()),
             commands: make_command_client(),
             missions: make_mission_client(),
             movement: make_movement_client(),
+            on_state: None,
         }
     }
 
@@ -335,6 +390,21 @@ mod tests {
     }
 
     fn run_script(typed: &[&str], script: Vec<Step>, fail_writes: bool) -> Ran {
+        run_observed(typed, script, fail_writes, None)
+    }
+
+    fn run_observed(
+        typed: &[&str],
+        script: Vec<Step>,
+        fail_writes: bool,
+        observer: Option<StateObserver>,
+    ) -> Ran {
+        let mut parts = parts();
+        parts.on_state = observer;
+        run_parts(typed, script, fail_writes, parts)
+    }
+
+    fn run_parts(typed: &[&str], script: Vec<Step>, fail_writes: bool, mut parts: Parts) -> Ran {
         let (sender, input) = mpsc::channel();
         for line in typed {
             sender.send(line.to_string()).expect("receiver is alive");
@@ -347,7 +417,6 @@ mod tests {
             written: Vec::new(),
             fail_writes,
         };
-        let mut parts = parts();
         let mut printed = Vec::new();
 
         let error = run(
@@ -385,6 +454,38 @@ mod tests {
             command,
             result: MavResult::MAV_RESULT_ACCEPTED,
         }))
+    }
+
+    #[test]
+    fn events_from_the_mission_client_are_printed() {
+        let mut parts = parts();
+        parts.missions = make_fake_mission_client(mission::Output {
+            send: Vec::new(),
+            events: vec![Event::Verified(3)],
+        });
+
+        let ran = run_parts(&[], vec![heartbeat()], false, parts);
+
+        assert!(
+            ran.printed
+                .contains("mission verify: read back 3 items, all match\n"),
+            "{:?}",
+            ran.printed
+        );
+    }
+
+    #[test]
+    fn the_observer_is_told_the_state_and_link_health() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        let observer: StateObserver =
+            Box::new(move |state, link_ok| sink.borrow_mut().push((state.armed, link_ok)));
+
+        run_observed(&[], vec![heartbeat()], false, Some(observer));
+
+        let seen = seen.borrow();
+        assert!(!seen.is_empty());
+        assert_eq!(seen.last(), Some(&(false, true)));
     }
 
     #[test]
@@ -570,8 +671,9 @@ mod tests {
         assert!(ran.printed.contains("needs GUIDED mode"), "{}", ran.printed);
     }
 
-    #[test]
-    fn a_movement_while_flying_is_sent() {
+    /// Learns a flying state in GUIDED on one connection, then types `line` on the next and plays
+    /// `script` there. `sent` and `printed` are from the second connection.
+    fn fly_then_type(line: &str, script: Vec<Step>) -> Ran {
         use mavlink::dialects::ardupilotmega::GLOBAL_POSITION_INT_DATA;
         let flying = Step::Receive(MavMessage::HEARTBEAT(HEARTBEAT_DATA {
             autopilot: MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
@@ -586,9 +688,7 @@ mod tests {
         let (sender, input) = mpsc::channel();
         let now = Cell::new(Instant::now());
         let mut parts = parts();
-        let mut printed = Vec::new();
-        // The first connection learns the state; the line is typed for the second.
-        for script in [vec![flying, airborne], vec![Step::Wait(Duration::ZERO)]] {
+        let mut connect = |script: Vec<Step>| {
             let mut stream = FakeStream {
                 script: script.into(),
                 unread: VecDeque::new(),
@@ -596,19 +696,73 @@ mod tests {
                 written: Vec::new(),
                 fail_writes: false,
             };
-            let _ = run(
+            let mut printed = Vec::new();
+            let error = run(
                 make_link(&mut stream).as_mut(),
                 &mut parts,
                 &input,
                 || now.get(),
                 &mut printed,
-            );
-            sender.send("move north 3".to_string()).expect("open");
+            )
+            .expect_err("run only ends with an error");
+            let mut decoder = make_link(io::Cursor::new(stream.written));
+            let mut sent = Vec::new();
+            while let Ok(received) = decoder.receive() {
+                sent.extend(received.map(|(_, message)| message));
+            }
+            (error, printed, sent)
+        };
+        connect(vec![flying, airborne]);
+        sender.send(line.to_string()).expect("open");
+        let (error, printed, sent) = connect(script);
+        Ran {
+            error,
+            printed: String::from_utf8(printed).expect("text"),
+            sent,
+            parts,
         }
+    }
 
-        let printed = String::from_utf8(printed).expect("text");
-        assert!(printed.contains("sent move north 3"), "{printed}");
-        assert!(parts.movement.moving());
+    #[test]
+    fn a_movement_while_flying_is_sent() {
+        let ran = fly_then_type("move north 3", vec![Step::Wait(Duration::ZERO)]);
+
+        assert!(ran.printed.contains("sent move north 3"), "{}", ran.printed);
+        assert!(ran.parts.movement.moving());
+    }
+
+    #[test]
+    fn a_velocity_is_resent_to_the_vehicle_until_its_time_is_up() {
+        let velocities = |ran: &Ran| {
+            ran.sent
+                .iter()
+                .filter_map(|message| match message {
+                    MavMessage::SET_POSITION_TARGET_LOCAL_NED(data) => Some(data.vx),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Sent when typed, and again once the resend period has passed.
+        let ran = fly_then_type(
+            "move north 3 10",
+            vec![
+                Step::Wait(Duration::ZERO),
+                Step::Wait(Duration::from_millis(600)),
+            ],
+        );
+        assert_eq!(velocities(&ran), [3.0, 3.0]);
+
+        // Past its 1 s, the movement ends with a velocity of zero.
+        let ran = fly_then_type(
+            "move north 3 1",
+            vec![
+                Step::Wait(Duration::ZERO),
+                Step::Wait(Duration::from_millis(1100)),
+            ],
+        );
+        assert_eq!(velocities(&ran), [3.0, 0.0]);
+        assert!(!ran.parts.movement.moving());
     }
 
     #[test]

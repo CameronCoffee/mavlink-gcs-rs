@@ -58,10 +58,29 @@ the C++ project's simulator, so stop that one first.
 
 Wait for `LINK OK` and a 3D GPS fix, then type `guided`, `arm` and `takeoff 10`.
 
+## Window (optional)
+
+An [egui](https://github.com/emilk/egui) window shows the same telemetry, with an attitude indicator,
+buttons for the commands, and a log. It is behind the `gui` feature, so the default build does not
+compile it. Each button sends a typed command line, so the window adds no command logic of its own.
+
+```
+cargo run --features gui --bin mavlink-gcs-gui                  # needs a desktop: Rust on the host
+```
+
+It defaults to `127.0.0.1 5760`, the simulator's published port. To get a Windows `.exe` from Docker
+without installing Rust on the host:
+
+```
+docker compose run --rm dev sh -c 'apt-get update && apt-get install -y gcc-mingw-w64-x86-64 &&
+  rustup target add x86_64-pc-windows-gnu &&
+  cargo build --release --features gui --target x86_64-pc-windows-gnu --bin mavlink-gcs-gui'
+```
+
 ## Known limitations
 
 - a line typed during a slow connection attempt is held, and runs once connected
-- no submarine support or graphical interface yet
+- no submarine support
 
 ## Layout
 
@@ -75,7 +94,9 @@ Wait for `LINK OK` and a 3D GPS fix, then type `guided`, `arm` and `takeoff 10`.
 | `src/link.rs` | MAVLink framing over any byte stream, using the [`mavlink`](https://crates.io/crates/mavlink) crate |
 | `src/station.rs` | serves one connection, joining the parts above (stream, clock, input and output passed in) |
 | `src/console.rs` | arguments, typed commands and the status line |
-| `src/main.rs` | TCP connection, keyboard, clock and the retry loop |
+| `src/connect.rs` | TCP connection, clock and the retry loop |
+| `src/main.rs` | the console program: keyboard in, text out |
+| `src/gui.rs`, `src/bin/gui.rs` | the optional egui window (`gui` feature) |
 
 ## License
 

@@ -621,6 +621,19 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
+    fn comparison_treats_the_global_int_frame_as_global() {
+        let mut sent = mission();
+        sent[2].frame = MavFrame::MAV_FRAME_GLOBAL;
+        let mut stored = sent.clone();
+        stored[2].frame = MavFrame::MAV_FRAME_GLOBAL_INT;
+        assert_eq!(compare(&sent, &stored), None);
+
+        stored[2].frame = MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT;
+        assert!(compare(&sent, &stored).is_some());
+    }
+
+    #[test]
     fn a_download_lists_the_vehicles_mission() {
         let mut client = MissionClientImpl::default();
         client.download(VEHICLE, Instant::now());

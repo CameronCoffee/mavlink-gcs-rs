@@ -1,6 +1,6 @@
 //! The text side of the program: arguments, typed commands and the status line.
 
-use std::io::BufRead;
+use std::io::{self, BufRead, Write};
 use std::num::ParseIntError;
 use std::ops::RangeInclusive;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -41,14 +41,14 @@ pub fn parse(line: &str) -> Option<Command> {
     let command = match words.next()? {
         "arm" => Command::arm(),
         "disarm" => Command::disarm(),
-        "takeoff" => Command::takeoff(number_in(words.next()?, 1.0..=100.0)?),
+        "takeoff" => Command::takeoff(words.next()?.parse().ok()?)?,
         "land" => Command::land(),
         "mode" => mode(words.next()?)?,
         "althold" => mode("alt_hold")?,
         name @ ("guided" | "loiter" | "brake" | "stabilize" | "poshold" | "circle" | "auto"
         | "rtl") => mode(name)?,
-        "speed" => Command::change_speed(number_in(words.next()?, 0.5..=20.0)?),
-        "yaw" => Command::yaw(number_in(words.next()?, 0.0..=360.0)?),
+        "speed" => Command::change_speed(words.next()?.parse().ok()?)?,
+        "yaw" => Command::yaw(words.next()?.parse().ok()?)?,
         "pause" => Command::pause(),
         "resume" => Command::resume(),
         "sethome" => Command::set_home(),
@@ -114,18 +114,21 @@ fn velocity(words: &[&str]) -> Option<Movement> {
             "down" => Direction::Down,
             _ => return None,
         },
-        metres_per_second: number_in(speed, 0.5..=10.0)?,
-        seconds: number(seconds, 5.0, 1.0..=30.0)?,
+        // The movement client checks the ranges.
+        metres_per_second: speed.parse().ok()?,
+        seconds: match seconds {
+            Some(text) => text.parse().ok()?,
+            None => 5.0,
+        },
     })
 }
 
 /// The command to switch to a Copter mode, by name in any case.
 fn mode(name: &str) -> Option<Command> {
     (0..=30).find_map(|number| {
-        let known = copter_mode_name(number);
-        known
+        copter_mode_name(number)
             .eq_ignore_ascii_case(name)
-            .then(|| Command::set_mode(number, &known))
+            .then(|| Command::set_mode(number))
     })
 }
 
@@ -179,11 +182,11 @@ pub fn fly_mission(state: &VehicleState) -> Vec<Command> {
     let mut steps = Vec::new();
     if !state.armed {
         if state.custom_mode != GUIDED {
-            steps.push(Command::set_mode(GUIDED, "GUIDED"));
+            steps.push(Command::set_mode(GUIDED));
         }
         steps.push(Command::arm());
     }
-    steps.push(Command::set_mode(AUTO, "AUTO"));
+    steps.push(Command::set_mode(AUTO));
     steps.push(Command::mission_start());
     steps
 }
@@ -251,6 +254,38 @@ fn forward_lines(reader: impl BufRead, sender: &Sender<String>) {
     }
 }
 
+/// A `Write` that hands each completed line of text to a function, for showing the station's output
+/// somewhere other than a terminal.
+pub struct LineWriter<F: FnMut(String)> {
+    pending: Vec<u8>,
+    deliver: F,
+}
+
+impl<F: FnMut(String)> LineWriter<F> {
+    pub fn new(deliver: F) -> Self {
+        Self {
+            pending: Vec::new(),
+            deliver,
+        }
+    }
+}
+
+impl<F: FnMut(String)> Write for LineWriter<F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(bytes);
+        while let Some(end) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line[..end]);
+            (self.deliver)(text.trim_end_matches('\r').to_string());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,8 +312,8 @@ mod tests {
     fn each_typed_word_makes_its_command() {
         assert_eq!(parse("arm"), Some(Command::arm()));
         assert_eq!(parse("disarm"), Some(Command::disarm()));
-        assert_eq!(parse("guided"), Some(Command::set_mode(4, "GUIDED")));
-        assert_eq!(parse("  takeoff   12.5 "), Some(Command::takeoff(12.5)));
+        assert_eq!(parse("guided"), Some(Command::set_mode(4)));
+        assert_eq!(parse("  takeoff   12.5 "), Command::takeoff(12.5));
         assert_eq!(parse("land"), Some(Command::land()));
     }
 
@@ -296,14 +331,14 @@ mod tests {
             ("mode Smart_RTL", 21),
         ] {
             let command = parse(line).expect(line);
-            assert_eq!(command.params[1], number as f32, "{line}");
+            assert_eq!(command, Command::set_mode(number), "{line}");
         }
     }
 
     #[test]
     fn flight_adjustments_are_parsed() {
-        assert_eq!(parse("speed 3"), Some(Command::change_speed(3.0)));
-        assert_eq!(parse("yaw 90"), Some(Command::yaw(90.0)));
+        assert_eq!(parse("speed 3"), Command::change_speed(3.0));
+        assert_eq!(parse("yaw 90"), Command::yaw(90.0));
         assert_eq!(parse("pause"), Some(Command::pause()));
         assert_eq!(parse("resume"), Some(Command::resume()));
         assert_eq!(parse("sethome"), Some(Command::set_home()));
@@ -368,8 +403,6 @@ mod tests {
             "goto 0 0 high",
             "move",
             "move left 3",
-            "move east 50",
-            "move east 3 600",
         ] {
             assert!(matches!(parse_movement(line), Some(Err(_))), "{line}");
         }
@@ -460,7 +493,7 @@ mod tests {
             };
             fly_mission(&state)
                 .into_iter()
-                .map(|command| command.label)
+                .map(|command| command.label().to_string())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -505,5 +538,18 @@ mod tests {
         let mut remaining = "arm\nland\n".as_bytes();
         forward_lines(&mut remaining, &sender);
         assert_eq!(remaining, b"land\n");
+    }
+
+    #[test]
+    fn the_line_writer_delivers_whole_lines_only() {
+        let mut lines = Vec::new();
+        {
+            let mut writer = LineWriter::new(|line| lines.push(line));
+            write!(writer, "first\r\nsec").expect("write");
+            assert!(writer.pending.starts_with(b"sec"));
+            writeln!(writer, "ond").expect("write");
+            writeln!(writer).expect("write");
+        }
+        assert_eq!(lines, ["first", "second", ""]);
     }
 }
