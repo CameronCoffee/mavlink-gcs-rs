@@ -13,6 +13,7 @@ and is built with Claude Code.
 - shows mode, armed state, position, attitude, speed, battery and GPS once a second
 - reports `LINK LOST` after 3 s without a vehicle heartbeat
 - takes typed commands and reports how each one ended
+- shows the autopilot's warnings, such as why it refused to arm
 
 The command protocol sends one command at a time and waits for its acknowledgement. It resends if
 none arrives, and gives up after three attempts. Steps submitted as a sequence stop at the first one
@@ -58,9 +59,9 @@ the C++ project's simulator, so stop that one first.
 
 Wait for `LINK OK` and a 3D GPS fix, then type `guided`, `arm` and `takeoff 10`.
 
-## Window (optional)
+## Windows (optional)
 
-An [egui](https://github.com/emilk/egui) window shows the same telemetry, with an attitude indicator,
+An [egui](https://github.com/emilk/egui) program shows the same telemetry, with an attitude indicator,
 buttons for the commands, and a log. It is behind the `gui` feature, so the default build does not
 compile it. Each button sends a typed command line, so the window adds no command logic of its own.
 
@@ -68,7 +69,24 @@ compile it. Each button sends a typed command line, so the window adds no comman
 cargo run --features gui --bin mavlink-gcs-gui                  # needs a desktop: Rust on the host
 ```
 
-It defaults to `127.0.0.1 5760`, the simulator's published port. To get a Windows `.exe` from Docker
+It defaults to one vehicle at `127.0.0.1:5760`, the simulator's published port. For more, name each
+one and give its address. Up to four are allowed, each in a window of its own with its own connection,
+buttons and log:
+
+```
+cargo run --features gui --bin mavlink-gcs-gui -- alpha=127.0.0.1:5760 bravo=127.0.0.1:5770
+```
+
+Names and addresses must be unique. Closing the first window ends the program; closing another only
+hides it, and the first window then offers to show it again. A second simulator, beside the one
+already running:
+
+```
+docker compose run -d --name sitl2 -p 127.0.0.1:5770:5760 sitl
+docker rm -f sitl2                                              # when finished
+```
+
+To get a Windows `.exe` from Docker
 without installing Rust on the host:
 
 ```
@@ -93,9 +111,12 @@ protocol could be added beside MAVLink without changing them.
 | `src/station.rs` | passes typed lines to a vehicle and shows what it says (stream, clock, input and output passed in) |
 | `src/console.rs` | arguments, typed commands and the status line |
 | `src/connect.rs` | TCP connection, clock and the retry loop |
+| `src/worker.rs` | runs one vehicle's station on its own thread, for the window |
 | `src/main.rs` | the console program: keyboard in, text out |
-| `src/gui.rs`, `src/bin/gui.rs` | the optional egui window (`gui` feature) |
-| `src/ardupilot/mod.rs` | the MAVLink implementation of `Vehicle`, joining the parts below |
+| `src/fleet.rs` | the named vehicles given on the window program's command line |
+| `src/gui.rs`, `src/bin/gui.rs` | the optional egui windows, one per vehicle (`gui` feature) |
+| `src/ardupilot/mod.rs` | the MAVLink module: `make_vehicle`, its only public item |
+| `src/ardupilot/vehicle.rs` | the MAVLink implementation of `Vehicle`, joining the parts below |
 | `src/ardupilot/command.rs` | the command protocol: queue, acknowledgements, resends, timeouts (no I/O, time passed in) |
 | `src/ardupilot/mission.rs` | the mission protocol and the square mission (no I/O, time passed in) |
 | `src/ardupilot/movement.rs` | go-to and velocity control, with distance, height and time limits |

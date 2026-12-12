@@ -22,8 +22,21 @@ pub struct Parts {
 
 pub type StateObserver = Box<dyn FnMut(&VehicleState, bool)>;
 
-/// Runs until the connection fails, so it only ever returns an error.
+/// Serves one connection until it fails, so it only ever returns an error. Before returning, it
+/// cancels anything unfinished and says what was cancelled.
 pub fn run(
+    stream: Box<dyn ByteStream>,
+    parts: &mut Parts,
+    input: &Receiver<String>,
+    clock: impl FnMut() -> Instant,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let served = serve(stream, parts, input, clock, out);
+    let abandoned = abandon(parts, out);
+    served.and(abandoned) // the reason the connection failed comes first
+}
+
+fn serve(
     stream: Box<dyn ByteStream>,
     parts: &mut Parts,
     input: &Receiver<String>,
@@ -115,7 +128,7 @@ fn print(events: &mut Vec<Event>, out: &mut impl Write) -> io::Result<()> {
 }
 
 /// Cancels anything unfinished after a connection has failed, and says what was cancelled.
-pub fn abandon(parts: &mut Parts, out: &mut impl Write) -> io::Result<()> {
+fn abandon(parts: &mut Parts, out: &mut impl Write) -> io::Result<()> {
     let mut events = Vec::new();
     parts.vehicle.disconnected(&mut events);
     print(&mut events, out)
@@ -305,7 +318,6 @@ mod tests {
 
         let error = run(stream, &mut parts, &input, Instant::now, &mut printed)
             .expect_err("run only ends with an error");
-        abandon(&mut parts, &mut printed).expect("write to memory");
 
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         let printed = String::from_utf8(printed).expect("text");

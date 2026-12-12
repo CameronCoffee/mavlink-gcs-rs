@@ -1,19 +1,20 @@
-//! An egui window for the ground station, built only with the `gui` feature.
+//! The egui windows for the ground station, built only with the `gui` feature: one per vehicle.
 //!
-//! The station runs on its own thread exactly as it does for the console: the window sends it typed
-//! command lines, and gets back the text it prints and a copy of the vehicle state ten times a second.
-//! Every button just builds a command line, so the window needs no logic of its own for commands.
+//! Each vehicle has its own station, on its own thread (see `worker`), which runs exactly as it
+//! does for the console: its window sends it typed command lines, and gets back the text it prints and a copy of
+//! the vehicle state ten times a second. Every button just builds a command line, so a window needs
+//! no logic of its own for commands. Nothing is shared between vehicles.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Stroke, Vec2, ViewportId};
 
-use crate::connect::serve_forever;
-use crate::console::LineWriter;
-use crate::station::Parts;
+use crate::fleet::VehicleAddress;
 use crate::vehicle::{MOVE_SECONDS, MOVE_SPEED_MPS, TAKEOFF_ALTITUDE_M, Vehicle, VehicleState};
+use crate::worker::spawn_station;
 
 const LOG_LINES: usize = 500;
 const INDICATOR_RADIUS: f32 = 90.0;
@@ -56,7 +57,9 @@ impl Default for Form {
     }
 }
 
-pub struct GcsApp {
+/// What one vehicle's window shows, and the channels to its station thread.
+struct VehiclePanel {
+    name: String,
     snapshots: Receiver<Snapshot>,
     lines: Receiver<String>,
     commands: Sender<String>,
@@ -65,42 +68,41 @@ pub struct GcsApp {
     form: Form,
 }
 
-impl GcsApp {
-    /// Starts the station thread, which connects to `host:port` and keeps trying.
-    pub fn start(
+impl VehiclePanel {
+    /// Starts the station thread, which connects to the vehicle and keeps trying. `viewport` is
+    /// the window to repaint when there is something new.
+    fn start(
         ctx: egui::Context,
-        host: String,
-        port: u16,
+        viewport: ViewportId,
+        address: VehicleAddress,
         make_vehicle: fn() -> Box<dyn Vehicle>,
     ) -> Self {
         let (snapshot_sender, snapshots) = mpsc::channel();
         let (line_sender, lines) = mpsc::channel();
-        let (commands, input) = mpsc::channel();
 
-        thread::spawn(move || {
-            let repaint = ctx.clone();
-            let mut parts = Parts {
-                vehicle: make_vehicle(),
-                on_state: Some(Box::new(move |state, link_ok| {
-                    let snapshot = Snapshot {
-                        state: state.clone(),
-                        link_ok,
-                    };
-                    if snapshot_sender.send(snapshot).is_ok() {
-                        repaint.request_repaint();
-                    }
-                })),
-            };
-            let mut out = LineWriter::new(move |line| {
-                if line_sender.send(line).is_ok() {
-                    ctx.request_repaint();
+        let repaint = ctx.clone();
+        let commands = spawn_station(
+            &address,
+            make_vehicle,
+            move |state, link_ok| {
+                let snapshot = Snapshot {
+                    state: state.clone(),
+                    link_ok,
+                };
+                if snapshot_sender.send(snapshot).is_ok() {
+                    repaint.request_repaint_of(viewport);
                 }
-            });
-            // Only ends if the window has gone, which ends the program anyway.
-            let _ = serve_forever(&host, port, &mut parts, &input, &mut out);
-        });
+            },
+            move |line| {
+                if line_sender.send(line).is_ok() {
+                    ctx.request_repaint_of(viewport);
+                }
+            },
+        );
+        let name = address.name;
 
         Self {
+            name,
             snapshots,
             lines,
             commands,
@@ -252,9 +254,23 @@ impl GcsApp {
         }
     }
 
+    fn show(&mut self, ui: &mut egui::Ui) {
+        self.receive();
+        // The name is part of each panel's id, so no two windows share what egui remembers.
+        let name = self.name.clone();
+        egui::Panel::bottom(("log", name.as_str()))
+            .resizable(false)
+            .show(ui, |ui| self.log_panel(ui));
+        egui::Panel::left(("commands", name.as_str()))
+            .resizable(false)
+            .show(ui, |ui| self.command_panel(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.telemetry_panel(ui));
+    }
+
     fn telemetry_panel(&self, ui: &mut egui::Ui) {
         let state = &self.latest.state;
         ui.horizontal(|ui| {
+            ui.heading(&self.name);
             let (text, colour) = if self.latest.link_ok {
                 ("LINK OK", Color32::LIGHT_GREEN)
             } else {
@@ -288,17 +304,112 @@ impl GcsApp {
     }
 }
 
+/// The size each window opens at.
+pub const WINDOW_SIZE: [f32; 2] = [820.0, 620.0];
+
+/// The first vehicle is shown in the program's main window, and each of the others in a window of
+/// its own.
+pub struct GcsApp {
+    windows: Vec<VehicleWindow>,
+}
+
+struct VehicleWindow {
+    title: String,
+    name: String,
+    viewport: ViewportId,
+    panel: Arc<Mutex<VehiclePanel>>,
+    hidden: Arc<AtomicBool>,
+}
+
+impl GcsApp {
+    /// Starts a station for each vehicle.
+    pub fn start(
+        ctx: egui::Context,
+        fleet: Vec<VehicleAddress>,
+        make_vehicle: fn() -> Box<dyn Vehicle>,
+    ) -> Self {
+        let windows = fleet
+            .into_iter()
+            .enumerate()
+            .map(|(index, address)| {
+                let viewport = if index == 0 {
+                    ViewportId::ROOT
+                } else {
+                    ViewportId::from_hash_of(&address.name)
+                };
+                VehicleWindow {
+                    title: window_title(&address),
+                    name: address.name.clone(),
+                    viewport,
+                    panel: Arc::new(Mutex::new(VehiclePanel::start(
+                        ctx.clone(),
+                        viewport,
+                        address,
+                        make_vehicle,
+                    ))),
+                    hidden: Arc::default(),
+                }
+            })
+            .collect();
+        Self { windows }
+    }
+}
+
 impl eframe::App for GcsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.receive();
-        egui::Panel::bottom("log")
-            .resizable(false)
-            .show(ui, |ui| self.log_panel(ui));
-        egui::Panel::left("commands")
-            .resizable(false)
-            .show(ui, |ui| self.command_panel(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.telemetry_panel(ui));
+        let Some((main, others)) = self.windows.split_first() else {
+            return;
+        };
+
+        // Closing a vehicle's window only hides it: its station carries on, and this brings it back.
+        if others.iter().any(|w| w.hidden.load(Ordering::Relaxed)) {
+            egui::Panel::top("hidden windows").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for window in others {
+                        if window.hidden.load(Ordering::Relaxed)
+                            && ui.button(format!("Show {}", window.name)).clicked()
+                        {
+                            window.hidden.store(false, Ordering::Relaxed);
+                        }
+                    }
+                });
+            });
+        }
+        lock(&main.panel).show(ui);
+
+        for window in others {
+            if window.hidden.load(Ordering::Relaxed) {
+                lock(&window.panel).receive(); // so that nothing piles up unread
+                continue;
+            }
+            let panel = Arc::clone(&window.panel);
+            let hidden = Arc::clone(&window.hidden);
+            ui.ctx().show_viewport_deferred(
+                window.viewport,
+                egui::ViewportBuilder::default()
+                    .with_title(&window.title)
+                    .with_inner_size(WINDOW_SIZE),
+                move |ui, _| {
+                    if ui.input(|input| input.viewport().close_requested()) {
+                        hidden.store(true, Ordering::Relaxed);
+                        ui.ctx().request_repaint_of(ViewportId::ROOT);
+                    } else {
+                        lock(&panel).show(ui);
+                    }
+                },
+            );
+        }
     }
+}
+
+/// A panic while drawing ends the program, so a poisoned lock is of no further interest.
+fn lock(panel: &Mutex<VehiclePanel>) -> MutexGuard<'_, VehiclePanel> {
+    panel.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn window_title(address: &VehicleAddress) -> String {
+    let VehicleAddress { name, host, port } = address;
+    format!("{name} - MAVLink ground station ({host}:{port})")
 }
 
 fn is_status_line(line: &str) -> bool {

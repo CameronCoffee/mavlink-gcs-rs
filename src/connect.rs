@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::station::{Parts, abandon, run};
+use crate::station::{Parts, run};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -25,7 +25,6 @@ pub fn serve_forever(
             .and_then(|stream| run(Box::new(stream), parts, input, Instant::now, out));
         if let Err(error) = served {
             writeln!(out, "{error}; retrying in {} s", RETRY_DELAY.as_secs())?;
-            abandon(parts, out)?;
         }
         thread::sleep(RETRY_DELAY);
         while input.try_recv().is_ok() {} // drop anything typed while disconnected

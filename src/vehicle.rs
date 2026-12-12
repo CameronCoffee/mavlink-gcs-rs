@@ -74,6 +74,8 @@ pub enum Event {
     },
     /// Progress or the result of a mission request, as text.
     Mission(String),
+    /// A warning or worse from the vehicle itself, such as why it refused to arm.
+    Warning(String),
 }
 
 impl fmt::Display for Event {
@@ -86,6 +88,7 @@ impl fmt::Display for Event {
                 write!(formatter, "{}: {outcome}", command.label())
             }
             Event::Mission(text) => write!(formatter, "{text}"),
+            Event::Warning(text) => write!(formatter, "vehicle: {text}"),
         }
     }
 }
