@@ -6,7 +6,6 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::link::make_link;
 use crate::station::{Parts, abandon, run};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -23,7 +22,7 @@ pub fn serve_forever(
     loop {
         writeln!(out, "connecting to {host}:{port} ...")?;
         let served = connect(host, port, out)
-            .and_then(|stream| run(make_link(stream).as_mut(), parts, input, Instant::now, out));
+            .and_then(|stream| run(Box::new(stream), parts, input, Instant::now, out));
         if let Err(error) = served {
             writeln!(out, "{error}; retrying in {} s", RETRY_DELAY.as_secs())?;
             abandon(parts, out)?;

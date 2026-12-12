@@ -84,19 +84,24 @@ docker compose run --rm dev sh -c 'apt-get update && apt-get install -y gcc-ming
 
 ## Layout
 
+The station, console and window deal only with the `Vehicle` trait and its plain types, so another
+protocol could be added beside MAVLink without changing them.
+
 | File | Role |
 |------|------|
-| `src/command.rs` | the command protocol: queue, acknowledgements, resends, timeouts (no I/O, time passed in) |
-| `src/mission.rs` | the mission protocol and the square mission (no I/O, time passed in) |
-| `src/movement.rs` | go-to and velocity control, with distance, height and time limits |
-| `src/telemetry.rs` | applies messages to the vehicle state, tracks link health (no I/O, time passed in) |
-| `src/session.rs` | what to send and when: heartbeat and stream requests (no I/O, time passed in) |
-| `src/link.rs` | MAVLink framing over any byte stream, using the [`mavlink`](https://crates.io/crates/mavlink) crate |
-| `src/station.rs` | serves one connection, joining the parts above (stream, clock, input and output passed in) |
+| `src/vehicle.rs` | the `Vehicle` trait, and the commands, movements, state and events that cross it |
+| `src/station.rs` | passes typed lines to a vehicle and shows what it says (stream, clock, input and output passed in) |
 | `src/console.rs` | arguments, typed commands and the status line |
 | `src/connect.rs` | TCP connection, clock and the retry loop |
 | `src/main.rs` | the console program: keyboard in, text out |
 | `src/gui.rs`, `src/bin/gui.rs` | the optional egui window (`gui` feature) |
+| `src/ardupilot/mod.rs` | the MAVLink implementation of `Vehicle`, joining the parts below |
+| `src/ardupilot/command.rs` | the command protocol: queue, acknowledgements, resends, timeouts (no I/O, time passed in) |
+| `src/ardupilot/mission.rs` | the mission protocol and the square mission (no I/O, time passed in) |
+| `src/ardupilot/movement.rs` | go-to and velocity control, with distance, height and time limits |
+| `src/ardupilot/telemetry.rs` | applies messages to the vehicle state, tracks link health (no I/O, time passed in) |
+| `src/ardupilot/session.rs` | what to send and when: heartbeat and stream requests (no I/O, time passed in) |
+| `src/ardupilot/link.rs` | MAVLink framing over any byte stream, using the [`mavlink`](https://crates.io/crates/mavlink) crate |
 
 ## License
 

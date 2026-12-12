@@ -10,14 +10,10 @@ use std::thread;
 
 use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
 
-use crate::command::{TAKEOFF_ALTITUDE_M, make_command_client};
 use crate::connect::serve_forever;
 use crate::console::LineWriter;
-use crate::mission::make_mission_client;
-use crate::movement::{MOVE_SECONDS, MOVE_SPEED_MPS, make_movement_client};
-use crate::session::make_session;
 use crate::station::Parts;
-use crate::telemetry::{VehicleState, copter_mode_name, make_telemetry};
+use crate::vehicle::{MOVE_SECONDS, MOVE_SPEED_MPS, TAKEOFF_ALTITUDE_M, Vehicle, VehicleState};
 
 const LOG_LINES: usize = 500;
 const INDICATOR_RADIUS: f32 = 90.0;
@@ -71,7 +67,12 @@ pub struct GcsApp {
 
 impl GcsApp {
     /// Starts the station thread, which connects to `host:port` and keeps trying.
-    pub fn start(ctx: egui::Context, host: String, port: u16) -> Self {
+    pub fn start(
+        ctx: egui::Context,
+        host: String,
+        port: u16,
+        make_vehicle: fn() -> Box<dyn Vehicle>,
+    ) -> Self {
         let (snapshot_sender, snapshots) = mpsc::channel();
         let (line_sender, lines) = mpsc::channel();
         let (commands, input) = mpsc::channel();
@@ -79,10 +80,7 @@ impl GcsApp {
         thread::spawn(move || {
             let repaint = ctx.clone();
             let mut parts = Parts {
-                session: make_session(make_telemetry()),
-                commands: make_command_client(),
-                missions: make_mission_client(),
-                movement: make_movement_client(),
+                vehicle: make_vehicle(),
                 on_state: Some(Box::new(move |state, link_ok| {
                     let snapshot = Snapshot {
                         state: state.clone(),
@@ -264,7 +262,7 @@ impl GcsApp {
             };
             ui.colored_label(colour, text);
             if self.latest.link_ok {
-                ui.strong(copter_mode_name(state.custom_mode));
+                ui.strong(state.mode.to_string());
                 if state.armed {
                     ui.colored_label(Color32::LIGHT_RED, "ARMED");
                 } else {
@@ -331,7 +329,7 @@ pub fn move_line(direction: &str, speed_mps: f32, seconds: f32) -> String {
 pub fn readout(state: &VehicleState) -> Vec<(&'static str, String)> {
     let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
     let position = state.position;
-    let gps = if state.gps_fix >= 3 {
+    let gps = if state.has_3d_fix {
         "3D fix"
     } else {
         "no 3D fix"
@@ -443,7 +441,7 @@ fn attitude_indicator(ui: &mut egui::Ui, state: &VehicleState) {
 mod tests {
     use super::*;
     use crate::console::{parse, parse_movement};
-    use crate::telemetry::Position;
+    use crate::vehicle::Position;
 
     #[test]
     fn every_button_builds_a_line_the_console_understands() {

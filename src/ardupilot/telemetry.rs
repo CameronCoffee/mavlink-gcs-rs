@@ -2,44 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+use crate::vehicle::{Attitude, FlightMode, Position, VehicleState};
 use mavlink::MavHeader;
 use mavlink::dialects::ardupilotmega::{MavAutopilot, MavMessage, MavModeFlag};
 
 pub const LINK_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Latest known state, in display units. `None` means "not received, or unknown to the vehicle".
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct VehicleState {
-    pub armed: bool,
-    pub custom_mode: u32,
-    pub position: Option<Position>,
-    pub attitude: Option<Attitude>,
-    pub groundspeed_mps: Option<f32>,
-    pub climb_mps: Option<f32>,
-    pub heading_deg: Option<i16>,
-    pub battery_volts: Option<f32>,
-    pub battery_percent: Option<u8>,
-    /// GPS_FIX_TYPE: 3 or higher is a 3D fix.
-    pub gps_fix: u8,
-    pub satellites: Option<u8>,
-    /// The mission item being flown to, and the last one reached.
-    pub mission_current: Option<u16>,
-    pub mission_reached: Option<u16>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Position {
-    pub latitude_deg: f64,
-    pub longitude_deg: f64,
-    pub relative_altitude_m: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Attitude {
-    pub roll_deg: f32,
-    pub pitch_deg: f32,
-    pub yaw_deg: f32,
-}
 
 #[derive(Debug, Default)]
 struct TelemetryImpl {
@@ -93,7 +60,7 @@ impl Telemetry for TelemetryImpl {
                 return;
             }
             self.last_heartbeat = Some(now);
-            self.state.custom_mode = heartbeat.custom_mode;
+            self.state.mode = flight_mode(heartbeat.custom_mode);
             self.state.armed = heartbeat
                 .base_mode
                 .contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
@@ -132,7 +99,8 @@ impl Telemetry for TelemetryImpl {
                 self.state.battery_percent = u8::try_from(data.battery_remaining).ok();
             }
             MavMessage::GPS_RAW_INT(data) => {
-                self.state.gps_fix = data.fix_type as u8;
+                // GPS_FIX_TYPE: 3 or higher is a 3D fix.
+                self.state.has_3d_fix = data.fix_type as u8 >= 3;
                 self.state.satellites =
                     (data.satellites_visible != u8::MAX).then_some(data.satellites_visible);
             }
@@ -143,29 +111,43 @@ impl Telemetry for TelemetryImpl {
     }
 }
 
-/// ArduCopter flight mode names.
-pub fn copter_mode_name(mode: u32) -> String {
-    let name = match mode {
-        0 => "STABILIZE",
-        1 => "ACRO",
-        2 => "ALT_HOLD",
-        3 => "AUTO",
-        4 => "GUIDED",
-        5 => "LOITER",
-        6 => "RTL",
-        7 => "CIRCLE",
-        9 => "LAND",
-        11 => "DRIFT",
-        13 => "SPORT",
-        14 => "FLIP",
-        15 => "AUTOTUNE",
-        16 => "POSHOLD",
-        17 => "BRAKE",
-        18 => "THROW",
-        21 => "SMART_RTL",
-        _ => return format!("MODE({mode})"),
-    };
-    name.to_string()
+/// ArduCopter's numbers for the flight modes.
+const COPTER_MODES: [(u32, FlightMode); 17] = [
+    (0, FlightMode::Stabilize),
+    (1, FlightMode::Acro),
+    (2, FlightMode::AltHold),
+    (3, FlightMode::Auto),
+    (4, FlightMode::Guided),
+    (5, FlightMode::Loiter),
+    (6, FlightMode::Rtl),
+    (7, FlightMode::Circle),
+    (9, FlightMode::Land),
+    (11, FlightMode::Drift),
+    (13, FlightMode::Sport),
+    (14, FlightMode::Flip),
+    (15, FlightMode::Autotune),
+    (16, FlightMode::PosHold),
+    (17, FlightMode::Brake),
+    (18, FlightMode::Throw),
+    (21, FlightMode::SmartRtl),
+];
+
+fn flight_mode(number: u32) -> FlightMode {
+    COPTER_MODES
+        .iter()
+        .find(|(known, _)| *known == number)
+        .map_or(FlightMode::Unknown(number), |&(_, mode)| mode)
+}
+
+pub fn mode_number(mode: FlightMode) -> u32 {
+    if let FlightMode::Unknown(number) = mode {
+        return number;
+    }
+    COPTER_MODES
+        .iter()
+        .find(|(_, known)| *known == mode)
+        .map(|&(number, _)| number)
+        .expect("every named mode has a number")
 }
 
 #[cfg(test)]
@@ -212,7 +194,7 @@ pub(crate) mod tests {
 
         assert_eq!(telemetry.target(), Some(1));
         assert!(telemetry.state().armed);
-        assert_eq!(telemetry.state().custom_mode, 4);
+        assert_eq!(telemetry.state().mode, FlightMode::Guided);
     }
 
     #[test]
@@ -320,7 +302,7 @@ pub(crate) mod tests {
         assert_eq!(state.heading_deg, Some(90));
         assert_eq!(state.battery_volts, Some(12.6));
         assert_eq!(state.battery_percent, Some(80));
-        assert_eq!(state.gps_fix, 3);
+        assert!(state.has_3d_fix);
         assert_eq!(state.satellites, Some(10));
     }
 
@@ -357,7 +339,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn copter_modes_have_names() {
+    fn copter_mode_numbers_map_both_ways() {
         let names = [
             (0, "STABILIZE"),
             (1, "ACRO"),
@@ -370,10 +352,15 @@ pub(crate) mod tests {
             (9, "LAND"),
             (16, "POSHOLD"),
             (17, "BRAKE"),
+            (21, "SMART_RTL"),
             (99, "MODE(99)"),
         ];
-        for (mode, name) in names {
-            assert_eq!(copter_mode_name(mode), name);
+        for (number, name) in names {
+            assert_eq!(flight_mode(number).to_string(), name);
+            assert_eq!(mode_number(flight_mode(number)), number);
+        }
+        for &(number, mode) in &COPTER_MODES {
+            assert_eq!(mode_number(mode), number);
         }
     }
 }

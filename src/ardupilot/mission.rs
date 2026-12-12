@@ -17,7 +17,7 @@ use mavlink::dialects::ardupilotmega::{
     MISSION_REQUEST_LIST_DATA, MavCmd, MavFrame, MavMessage, MavMissionResult,
 };
 
-use crate::command::Target;
+use crate::ardupilot::command::Target;
 
 pub const TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MAX_RETRIES: u8 = 4;

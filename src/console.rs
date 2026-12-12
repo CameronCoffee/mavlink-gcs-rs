@@ -6,9 +6,7 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use crate::command::Command;
-use crate::movement::{Direction, Movement};
-use crate::telemetry::{VehicleState, copter_mode_name};
+use crate::vehicle::{Command, Direction, FlightMode, MissionRequest, Movement, VehicleState};
 
 /// `[host] [port]`, without the program name. Defaults to `sitl 5760`.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(String, u16), ParseIntError> {
@@ -123,27 +121,13 @@ fn velocity(words: &[&str]) -> Option<Movement> {
     })
 }
 
-/// The command to switch to a Copter mode, by name in any case.
+/// The command to switch to a flight mode, by name in any case.
 fn mode(name: &str) -> Option<Command> {
-    (0..=30).find_map(|number| {
-        copter_mode_name(number)
-            .eq_ignore_ascii_case(name)
-            .then(|| Command::set_mode(number))
-    })
+    FlightMode::from_name(name).map(Command::set_mode)
 }
 
 fn number_in(text: &str, range: RangeInclusive<f32>) -> Option<f32> {
     text.parse().ok().filter(|value| range.contains(value))
-}
-
-const AUTO: u32 = 3;
-const GUIDED: u32 = 4;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MissionRequest {
-    Square { side_m: f32, altitude_m: f32 },
-    Show,
-    Fly,
 }
 
 /// `None` if the line isn't about missions; an error says what is wrong with one that is.
@@ -177,27 +161,13 @@ fn number(word: Option<&str>, default: f32, range: RangeInclusive<f32>) -> Optio
     }
 }
 
-/// The steps to fly the uploaded mission: GUIDED and arm if needed, then AUTO and start.
-pub fn fly_mission(state: &VehicleState) -> Vec<Command> {
-    let mut steps = Vec::new();
-    if !state.armed {
-        if state.custom_mode != GUIDED {
-            steps.push(Command::set_mode(GUIDED));
-        }
-        steps.push(Command::arm());
-    }
-    steps.push(Command::set_mode(AUTO));
-    steps.push(Command::mission_start());
-    steps
-}
-
 pub fn status_line(state: &VehicleState) -> String {
     let mut line = format!(
         "{} {}",
-        copter_mode_name(state.custom_mode),
+        state.mode,
         if state.armed { "ARMED" } else { "disarmed" }
     );
-    if state.custom_mode == AUTO
+    if state.mode == FlightMode::Auto
         && let Some(item) = state.mission_current
     {
         line += &format!(" wp {item}");
@@ -225,11 +195,7 @@ pub fn status_line(state: &VehicleState) -> String {
     if let Some(percent) = state.battery_percent {
         line += &format!(" {percent}%");
     }
-    let fix = if state.gps_fix >= 3 {
-        "3D"
-    } else {
-        "no 3D fix"
-    };
+    let fix = if state.has_3d_fix { "3D" } else { "no 3D fix" };
     line += &format!(" | GPS {fix}");
     if let Some(satellites) = state.satellites {
         line += &format!(" ({satellites} sats)");
@@ -289,7 +255,7 @@ impl<F: FnMut(String)> Write for LineWriter<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::{Attitude, Position};
+    use crate::vehicle::{Attitude, Position};
 
     fn args(words: &[&str]) -> Result<(String, u16), ParseIntError> {
         parse_args(words.iter().map(|word| word.to_string()))
@@ -312,26 +278,26 @@ mod tests {
     fn each_typed_word_makes_its_command() {
         assert_eq!(parse("arm"), Some(Command::arm()));
         assert_eq!(parse("disarm"), Some(Command::disarm()));
-        assert_eq!(parse("guided"), Some(Command::set_mode(4)));
+        assert_eq!(parse("guided"), Some(Command::set_mode(FlightMode::Guided)));
         assert_eq!(parse("  takeoff   12.5 "), Command::takeoff(12.5));
         assert_eq!(parse("land"), Some(Command::land()));
     }
 
     #[test]
     fn modes_can_be_typed_by_name() {
-        for (line, number) in [
-            ("stabilize", 0),
-            ("althold", 2),
-            ("auto", 3),
-            ("loiter", 5),
-            ("rtl", 6),
-            ("circle", 7),
-            ("poshold", 16),
-            ("brake", 17),
-            ("mode Smart_RTL", 21),
+        for (line, mode) in [
+            ("stabilize", FlightMode::Stabilize),
+            ("althold", FlightMode::AltHold),
+            ("auto", FlightMode::Auto),
+            ("loiter", FlightMode::Loiter),
+            ("rtl", FlightMode::Rtl),
+            ("circle", FlightMode::Circle),
+            ("poshold", FlightMode::PosHold),
+            ("brake", FlightMode::Brake),
+            ("mode Smart_RTL", FlightMode::SmartRtl),
         ] {
             let command = parse(line).expect(line);
-            assert_eq!(command, Command::set_mode(number), "{line}");
+            assert_eq!(command, Command::set_mode(mode), "{line}");
         }
     }
 
@@ -427,7 +393,7 @@ mod tests {
     fn a_full_state_shows_every_field() {
         let state = VehicleState {
             armed: true,
-            custom_mode: 4,
+            mode: FlightMode::Guided,
             position: Some(Position {
                 latitude_deg: -37.5,
                 longitude_deg: 144.25,
@@ -443,7 +409,7 @@ mod tests {
             heading_deg: Some(90),
             battery_volts: Some(12.6),
             battery_percent: Some(80),
-            gps_fix: 3,
+            has_3d_fix: true,
             satellites: Some(10),
             mission_current: Some(2),
             mission_reached: Some(1),
@@ -484,35 +450,14 @@ mod tests {
     }
 
     #[test]
-    fn flying_a_mission_takes_only_the_steps_still_needed() {
-        let labels = |armed, custom_mode| {
-            let state = VehicleState {
-                armed,
-                custom_mode,
-                ..Default::default()
-            };
-            fly_mission(&state)
-                .into_iter()
-                .map(|command| command.label().to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            labels(false, 0),
-            ["mode GUIDED", "arm", "mode AUTO", "mission start"]
-        );
-        assert_eq!(labels(false, GUIDED), ["arm", "mode AUTO", "mission start"]);
-        assert_eq!(labels(true, GUIDED), ["mode AUTO", "mission start"]);
-    }
-
-    #[test]
     fn the_mission_item_shows_only_in_auto() {
         let mut state = VehicleState {
-            custom_mode: AUTO,
+            mode: FlightMode::Auto,
             mission_current: Some(2),
             ..Default::default()
         };
         assert!(status_line(&state).starts_with("AUTO disarmed wp 2"));
-        state.custom_mode = GUIDED;
+        state.mode = FlightMode::Guided;
         assert!(!status_line(&state).contains("wp"));
     }
 

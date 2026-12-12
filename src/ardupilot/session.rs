@@ -8,7 +8,7 @@ use mavlink::dialects::ardupilotmega::{
     MavType,
 };
 
-use crate::telemetry::Telemetry;
+use crate::ardupilot::telemetry::Telemetry;
 
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 const AUTOPILOT_COMPONENT: u8 = 1;
@@ -132,9 +132,9 @@ fn stream_request(target_system: u8, message_id: u32, rate_hz: f32) -> MavMessag
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::LINK_TIMEOUT;
-    use crate::telemetry::make_telemetry;
-    use crate::telemetry::tests::{from, heartbeat as vehicle_heartbeat};
+    use crate::ardupilot::telemetry::LINK_TIMEOUT;
+    use crate::ardupilot::telemetry::make_telemetry;
+    use crate::ardupilot::telemetry::tests::{from, heartbeat as vehicle_heartbeat};
     use mavlink::dialects::ardupilotmega::MavModeFlag;
 
     fn stream_requests(tick: &Tick) -> usize {

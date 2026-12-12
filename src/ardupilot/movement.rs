@@ -3,7 +3,6 @@
 //! Neither message is acknowledged. A go-to is sent once. A velocity must be resent, because
 //! ArduPilot stops the vehicle if it stops hearing it, and it ends with a velocity of zero.
 
-use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use mavlink::dialects::ardupilotmega::{
@@ -11,47 +10,17 @@ use mavlink::dialects::ardupilotmega::{
     SET_POSITION_TARGET_LOCAL_NED_DATA,
 };
 
-use crate::command::Target;
-use crate::telemetry::VehicleState;
+use crate::ardupilot::command::Target;
+use crate::vehicle::{Direction, FlightMode, MOVE_SECONDS, MOVE_SPEED_MPS, Movement, VehicleState};
 
 const RESEND_PERIOD: Duration = Duration::from_millis(500);
 pub const MAX_GOTO_M: f64 = 500.0;
 pub const MIN_HEIGHT_M: f32 = 2.0;
 pub const MAX_HEIGHT_M: f32 = 100.0;
-/// The speeds and durations a move accepts.
-pub const MOVE_SPEED_MPS: RangeInclusive<f32> = 0.5..=10.0;
-pub const MOVE_SECONDS: RangeInclusive<f32> = 1.0..=30.0;
-const GUIDED: u32 = 4;
 
 /// Ignore everything but velocity, and everything but position.
 const VELOCITY_ONLY: u16 = 0x0DC7;
 const POSITION_ONLY: u16 = 0x0DF8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    North,
-    South,
-    East,
-    West,
-    Up,
-    Down,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Movement {
-    /// Fly to a point. Without a height, keep the present one.
-    GoTo {
-        latitude_deg: f64,
-        longitude_deg: f64,
-        height_m: Option<f32>,
-    },
-    Move {
-        direction: Direction,
-        metres_per_second: f32,
-        seconds: f32,
-    },
-    Stop,
-}
 
 pub trait MovementClient {
     /// The messages that start a movement, replacing any under way, or why it is refused.
@@ -70,6 +39,7 @@ pub trait MovementClient {
     /// Stops resending, so the vehicle halts by itself.
     fn cancel(&mut self);
 
+    #[cfg(test)]
     fn moving(&self) -> bool;
 }
 
@@ -97,7 +67,7 @@ impl MovementClient for MovementClientImpl {
         state: &VehicleState,
         now: Instant,
     ) -> Result<Vec<MavMessage>, String> {
-        if state.custom_mode != GUIDED || !state.armed {
+        if state.mode != FlightMode::Guided || !state.armed {
             return Err("movement needs GUIDED mode, armed and airborne".to_string());
         }
         let Some(position) = state.position else {
@@ -176,7 +146,7 @@ impl MovementClient for MovementClientImpl {
     }
 
     fn tick(&mut self, state: &VehicleState, link_ok: bool, now: Instant) -> Vec<MavMessage> {
-        if !link_ok || state.custom_mode != GUIDED {
+        if !link_ok || state.mode != FlightMode::Guided {
             self.velocity = None;
         }
         let Some(velocity) = &mut self.velocity else {
@@ -198,6 +168,7 @@ impl MovementClient for MovementClientImpl {
         self.velocity = None;
     }
 
+    #[cfg(test)]
     fn moving(&self) -> bool {
         self.velocity.is_some()
     }
@@ -255,7 +226,7 @@ fn position_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::Position;
+    use crate::vehicle::Position;
 
     const VEHICLE: Target = Target {
         system: 1,
@@ -265,7 +236,7 @@ mod tests {
     fn flying(height: f32) -> VehicleState {
         VehicleState {
             armed: true,
-            custom_mode: GUIDED,
+            mode: FlightMode::Guided,
             position: Some(Position {
                 latitude_deg: -37.85,
                 longitude_deg: 144.97,
@@ -341,7 +312,7 @@ mod tests {
         let mut disarmed = flying(10.0);
         disarmed.armed = false;
         let mut loiter = flying(10.0);
-        loiter.custom_mode = 5;
+        loiter.mode = FlightMode::Loiter;
         let mut lost = flying(10.0);
         lost.position = None;
         for state in [on_ground.clone(), disarmed, loiter, lost] {
@@ -445,7 +416,7 @@ mod tests {
         let now = Instant::now();
         let state = flying(10.0);
         let mut landing = flying(10.0);
-        landing.custom_mode = 9;
+        landing.mode = FlightMode::Land;
 
         for (state_seen, link_ok) in [(&landing, true), (&state, false)] {
             client
