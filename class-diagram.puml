@@ -1,0 +1,242 @@
+@startuml
+title mavlink-gcs-rs - class diagram
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+skinparam defaultFontName DejaVu Sans
+skinparam packageStyle frame
+skinparam nodesep 35
+skinparam ranksep 55
+hide empty members
+
+package "gui and fleet" {
+  class GcsApp {
+    +start(ctx, fleet, make_vehicle)
+    +ui()
+  }
+  class VehicleWindow {
+    title : String
+    name : String
+    viewport : ViewportId
+    hidden : AtomicBool
+  }
+  class VehiclePanel {
+    name : String
+    snapshots : Receiver<Snapshot>
+    lines : Receiver<String>
+    commands : Sender<Input>
+    log : VecDeque<String>
+    --
+    start(ctx, viewport, address, make_vehicle)
+    show(ui)
+  }
+  class Form <<struct>>
+  class Snapshot {
+    +state : VehicleState
+    +link_ok : bool
+  }
+  class VehicleAddress {
+    +name : String
+    +host : String
+    +port : u16
+  }
+}
+
+package "worker and console" {
+  class worker <<module>> {
+    +spawn_station(address, make_vehicle, on_state, on_line) : Sender<Input>
+  }
+  class console <<module>> {
+    +parse_line(line) : Input
+    +spawn_input(reader) : Receiver<Input>
+  }
+}
+
+package "station" {
+  class station <<module>> {
+    +run(stream, parts, input, clock, out)
+  }
+  enum Input <<enum>> {
+    Request
+    Message
+  }
+  class Parts {
+    +vehicle : Box<dyn Vehicle>
+    +on_state : Option<StateObserver>
+  }
+}
+
+package "vehicle  (no protocol)" {
+  interface Vehicle <<trait>> {
+    connected(stream : Box<dyn ByteStream>)
+    poll(clock, events) : io::Result<()>
+    command(command, now, events)
+    fly(movement, now)
+    mission(request, now, events)
+    halt()
+    state() : &VehicleState
+    link_ok(now) : bool
+    disconnected(events)
+  }
+  interface ByteStream <<trait>>
+  enum Request <<enum>> {
+    Command
+    Fly
+    Mission
+  }
+  class Command {
+    +label() : String
+  }
+  enum Movement <<enum>> {
+    GoTo
+    Move
+    Stop
+  }
+  enum MissionRequest <<enum>> {
+    Square
+    Show
+    Fly
+  }
+  enum Event <<enum>> {
+    LinkUp
+    LinkLost
+    ItemReached
+    CommandFinished
+    Mission
+    Warning
+  }
+  enum Outcome <<enum>> {
+    Accepted
+    TemporarilyRejected
+    Denied
+    Unsupported
+    Failed
+    Cancelled
+    TimedOut
+  }
+  class VehicleState {
+    +armed : bool
+    +mode : FlightMode
+    +position : Option<Position>
+    +attitude : Option<Attitude>
+    +groundspeed, climb, heading
+    +battery, GPS, mission item
+  }
+  class Position
+  class Attitude
+  enum FlightMode <<enum>> {
+    Stabilize
+    Guided
+    Auto
+    Loiter
+    Rtl
+    ... 12 more
+    Unknown(u32)
+  }
+  enum Direction <<enum>> {
+    North, South, East
+    West, Up, Down
+  }
+}
+
+package "ardupilot  (all the MAVLink)" {
+  class VehicleImpl {
+    link : Option<Box<dyn Link>>
+    --
+    new(session, commands, missions, movement)
+  }
+  interface Link <<trait>> {
+    receive()
+    send(message)
+  }
+  interface Session <<trait>> {
+    telemetry()
+    reconnected()
+    receive(header, message, now)
+    tick(now)
+  }
+  interface Telemetry <<trait>> {
+    state()
+    target()
+    link_ok(now)
+    handle(header, message, now)
+  }
+  interface CommandClient <<trait>> {
+    submit(target, command, now)
+    submit_sequence(target, steps, now)
+    handle(header, message, now)
+    tick(now)
+    cancel_all()
+  }
+  interface MissionClient <<trait>> {
+    busy()
+    upload(target, items, now)
+    download(target, now)
+    handle(header, message, now)
+    tick(now)
+    cancel()
+  }
+  interface MovementClient <<trait>> {
+    start(movement, target, state, now)
+    tick(state, link_ok, now)
+    cancel()
+  }
+  class "LinkImpl<S>" as LinkImpl
+  class "MavlinkReader<S>" as MavlinkReader <<mavlink crate>>
+  class SessionImpl
+  class TelemetryImpl
+  class CommandClientImpl
+  class MissionClientImpl
+  class MovementClientImpl
+}
+
+' Windows
+GcsApp *-- "1..4" VehicleWindow
+VehicleWindow *-- "1" VehiclePanel
+VehiclePanel *-- Form
+VehiclePanel o-- Snapshot : latest
+GcsApp ..> VehicleAddress : uses
+VehiclePanel ..> worker : spawn_station
+VehiclePanel ..> console : typed box
+VehiclePanel ..> Input : sends
+worker ..> Parts : its thread owns one
+worker ..> station : calls run via connect::serve_forever
+console ..> Input : makes
+station ..> Input : receives
+station ..> Parts : drives
+Input ..> Request
+Request ..> Command
+Request ..> Movement
+Request ..> MissionRequest
+
+' The boundary
+Parts *-- "1" Vehicle
+Vehicle ..> ByteStream
+Vehicle ..> Command
+Vehicle ..> Movement
+Vehicle ..> MissionRequest
+Vehicle ..> Event
+Vehicle ..> VehicleState
+Event ..> Command
+Event ..> Outcome
+Movement ..> Direction
+VehicleState *-- FlightMode
+VehicleState *-- "0..1" Position
+VehicleState *-- "0..1" Attitude
+Snapshot *-- VehicleState
+
+' MAVLink side
+Vehicle <|.. VehicleImpl
+VehicleImpl *-- "0..1" Link
+VehicleImpl *-- Session
+VehicleImpl *-- CommandClient
+VehicleImpl *-- MissionClient
+VehicleImpl *-- MovementClient
+Link <|.. LinkImpl
+LinkImpl *-- MavlinkReader
+Session <|.. SessionImpl
+SessionImpl *-- Telemetry
+Telemetry <|.. TelemetryImpl
+CommandClient <|.. CommandClientImpl
+MissionClient <|.. MissionClientImpl
+MovementClient <|.. MovementClientImpl
+@enduml
