@@ -239,6 +239,8 @@ pub fn status_line(state: &VehicleState) -> String {
     line
 }
 
+const INPUT_CLOSED: &str = "keyboard input closed";
+
 /// Reads typed lines on a separate thread, so the main loop never waits for the keyboard.
 pub fn spawn_input(reader: impl BufRead + Send + 'static) -> Receiver<Input> {
     let (sender, receiver) = mpsc::channel();
@@ -248,6 +250,7 @@ pub fn spawn_input(reader: impl BufRead + Send + 'static) -> Receiver<Input> {
 
 /// Sends what each line asks until the input ends or fails, or nobody is listening. A line that
 /// isn't text is reported and skipped, so that one bad line doesn't stop the keyboard working.
+/// When the reading stops, it says so, as nothing typed after that would reach the station.
 fn forward_lines(reader: impl BufRead, sender: &Sender<Input>) {
     for line in reader.lines() {
         let input = match line {
@@ -259,9 +262,11 @@ fn forward_lines(reader: impl BufRead, sender: &Sender<Input>) {
             Err(_) => break,
         };
         if sender.send(input).is_err() {
-            break;
+            return;
         }
     }
+    // Ignored because it only fails if nobody is left to tell.
+    let _ = sender.send(Input::Message(INPUT_CLOSED.to_string()));
 }
 
 /// A `Write` that hands each completed line of text to a function, for showing the station's output
@@ -537,6 +542,7 @@ mod tests {
         let input = spawn_input("arm\nland\n".as_bytes());
         assert_eq!(input.recv(), Ok(parse_line("arm")));
         assert_eq!(input.recv(), Ok(parse_line("land")));
+        assert_eq!(input.recv(), Ok(Input::Message(INPUT_CLOSED.to_string())));
         assert!(input.recv().is_err());
     }
 
@@ -545,16 +551,17 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         forward_lines(&b"arm\n\xff\nland\n"[..], &sender);
         let received: Vec<_> = receiver.try_iter().collect();
-        assert_eq!(received.len(), 3);
+        assert_eq!(received.len(), 4);
         assert_eq!(received[0], parse_line("arm"));
         assert!(
             matches!(&received[1], Input::Message(text) if text.starts_with("unreadable line"))
         );
         assert_eq!(received[2], parse_line("land"));
+        assert_eq!(received[3], Input::Message(INPUT_CLOSED.to_string()));
     }
 
     #[test]
-    fn a_failing_reader_stops_the_reading() {
+    fn a_failing_reader_stops_the_reading_and_says_so() {
         /// Fails every read, as a broken keyboard would.
         struct FakeReader;
 
@@ -566,7 +573,8 @@ mod tests {
 
         let (sender, receiver) = mpsc::channel();
         forward_lines(io::BufReader::new(FakeReader), &sender);
-        assert_eq!(receiver.try_iter().count(), 0);
+        let received: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(received, [Input::Message(INPUT_CLOSED.to_string())]);
     }
 
     #[test]
