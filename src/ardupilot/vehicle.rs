@@ -280,8 +280,8 @@ mod tests {
     use crate::ardupilot::movement::make_movement_client;
     use crate::ardupilot::session::make_session;
     use crate::ardupilot::telemetry::{LINK_TIMEOUT, make_telemetry};
-    use crate::console::HELP;
-    use crate::station::{Parts, StateObserver, run};
+    use crate::console::{HELP, parse_line};
+    use crate::station::{Input, Parts, StateObserver, run};
     use mavlink::dialects::ardupilotmega::{
         COMMAND_ACK_DATA, HEARTBEAT_DATA, MavAutopilot, MavCmd, MavModeFlag, MavResult,
         STATUSTEXT_DATA,
@@ -417,7 +417,7 @@ mod tests {
     /// One connection that plays `script`: how it ended, what was printed and what was sent.
     fn connect(
         parts: &mut Parts,
-        input: &Receiver<String>,
+        input: &Receiver<Input>,
         now: &Rc<Cell<Instant>>,
         script: Vec<Step>,
         fail_writes: bool,
@@ -449,7 +449,7 @@ mod tests {
     fn run_parts(typed: &[&str], script: Vec<Step>, fail_writes: bool, mut parts: Parts) -> Ran {
         let (sender, input) = mpsc::channel();
         for line in typed {
-            sender.send(line.to_string()).expect("receiver is alive");
+            sender.send(parse_line(line)).expect("receiver is alive");
         }
         let now = Rc::new(Cell::new(Instant::now()));
         let (error, printed, sent) = connect(&mut parts, &input, &now, script, fail_writes);
@@ -468,7 +468,7 @@ mod tests {
         let now = Rc::new(Cell::new(Instant::now()));
         let mut parts = parts_of(make_vehicle());
         connect(&mut parts, &input, &now, learn, false);
-        sender.send(line.to_string()).expect("open");
+        sender.send(parse_line(line)).expect("open");
         let (error, printed, sent) = connect(&mut parts, &input, &now, script, false);
         Ran {
             error,

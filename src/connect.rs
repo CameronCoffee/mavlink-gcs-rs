@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::station::{Parts, run};
+use crate::station::{Input, Parts, run};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -16,7 +16,7 @@ pub fn serve_forever(
     host: &str,
     port: u16,
     parts: &mut Parts,
-    input: &Receiver<String>,
+    input: &Receiver<Input>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     loop {

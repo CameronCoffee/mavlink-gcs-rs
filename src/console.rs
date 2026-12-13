@@ -6,7 +6,10 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use crate::vehicle::{Command, Direction, FlightMode, MissionRequest, Movement, VehicleState};
+use crate::station::Input;
+use crate::vehicle::{
+    Command, Direction, FlightMode, MissionRequest, Movement, Request, VehicleState,
+};
 
 /// `[host] [port]`, without the program name. Defaults to `sitl 5760`.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(String, u16), ParseIntError> {
@@ -33,8 +36,28 @@ pub const HELP: &str = "commands:
   stop
   help";
 
+/// What a typed line asks for, or what to tell the operator about it.
+pub fn parse_line(line: &str) -> Input {
+    if line.trim() == "help" {
+        return Input::Message(HELP.to_string());
+    }
+    let parsed = if let Some(movement) = parse_movement(line) {
+        movement.map(Request::Fly)
+    } else if let Some(mission) = parse_mission(line) {
+        mission.map(Request::Mission)
+    } else if let Some(command) = parse(line) {
+        Ok(Request::Command(command))
+    } else {
+        Err(format!("unknown command: {line} (type help)"))
+    };
+    match parsed {
+        Ok(request) => Input::Request(request),
+        Err(message) => Input::Message(message),
+    }
+}
+
 /// The command for a typed line, or `None` if it isn't one.
-pub fn parse(line: &str) -> Option<Command> {
+fn parse(line: &str) -> Option<Command> {
     let mut words = line.split_whitespace();
     let command = match words.next()? {
         "arm" => Command::arm(),
@@ -57,7 +80,7 @@ pub fn parse(line: &str) -> Option<Command> {
 }
 
 /// `None` if the line isn't about movement; an error says what is wrong with one that is.
-pub fn parse_movement(line: &str) -> Option<Result<Movement, String>> {
+fn parse_movement(line: &str) -> Option<Result<Movement, String>> {
     // Commas count as spaces, so a position can be copied from the status line.
     let words: Vec<&str> = line
         .split(|c: char| c.is_whitespace() || c == ',')
@@ -75,14 +98,11 @@ pub fn parse_movement(line: &str) -> Option<Result<Movement, String>> {
     Some(movement.ok_or_else(|| format!("usage: {usage}")))
 }
 
-fn go_to(words: &[&str]) -> Option<Movement> {
-    let (latitude, longitude, height) = match words {
-        [latitude, longitude] => (latitude, longitude, None),
-        [latitude, longitude, height] => (latitude, longitude, Some(height)),
-        _ => return None,
-    };
+/// A go-to from its parts as text, or `None` if one isn't a number in range.
+pub fn go_to_point(latitude: &str, longitude: &str, height: Option<&str>) -> Option<Movement> {
     let degrees = |text: &str, limit: f64| {
-        text.parse::<f64>()
+        text.trim()
+            .parse::<f64>()
             .ok()
             .filter(|value| value.abs() <= limit)
     };
@@ -90,10 +110,18 @@ fn go_to(words: &[&str]) -> Option<Movement> {
         latitude_deg: degrees(latitude, 90.0)?,
         longitude_deg: degrees(longitude, 180.0)?,
         height_m: match height {
-            Some(text) => Some(text.parse().ok()?),
+            Some(text) => Some(text.trim().parse().ok()?),
             None => None,
         },
     })
+}
+
+fn go_to(words: &[&str]) -> Option<Movement> {
+    match words {
+        [latitude, longitude] => go_to_point(latitude, longitude, None),
+        [latitude, longitude, height] => go_to_point(latitude, longitude, Some(height)),
+        _ => None,
+    }
 }
 
 fn velocity(words: &[&str]) -> Option<Movement> {
@@ -131,7 +159,7 @@ fn number_in(text: &str, range: RangeInclusive<f32>) -> Option<f32> {
 }
 
 /// `None` if the line isn't about missions; an error says what is wrong with one that is.
-pub fn parse_mission(line: &str) -> Option<Result<MissionRequest, String>> {
+fn parse_mission(line: &str) -> Option<Result<MissionRequest, String>> {
     let mut words = line.split_whitespace();
     if words.next()? != "mission" {
         return None;
@@ -140,8 +168,16 @@ pub fn parse_mission(line: &str) -> Option<Result<MissionRequest, String>> {
         Some("show") => Ok(MissionRequest::Show),
         Some("fly") => Ok(MissionRequest::Fly),
         Some("square") => {
-            let side = number(words.next(), 40.0, 5.0..=500.0);
-            let altitude = number(words.next(), 15.0, 5.0..=100.0);
+            let side = number(
+                words.next(),
+                MissionRequest::DEFAULT_SQUARE_SIDE_M,
+                5.0..=500.0,
+            );
+            let altitude = number(
+                words.next(),
+                MissionRequest::DEFAULT_SQUARE_ALTITUDE_M,
+                5.0..=100.0,
+            );
             match (side, altitude) {
                 (Some(side_m), Some(altitude_m)) => {
                     Ok(MissionRequest::Square { side_m, altitude_m })
@@ -204,17 +240,25 @@ pub fn status_line(state: &VehicleState) -> String {
 }
 
 /// Reads typed lines on a separate thread, so the main loop never waits for the keyboard.
-pub fn spawn_input(reader: impl BufRead + Send + 'static) -> Receiver<String> {
+pub fn spawn_input(reader: impl BufRead + Send + 'static) -> Receiver<Input> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || forward_lines(reader, &sender));
     receiver
 }
 
-/// Sends each line until the input ends or fails, or nobody is listening.
-fn forward_lines(reader: impl BufRead, sender: &Sender<String>) {
+/// Sends what each line asks until the input ends or fails, or nobody is listening. A line that
+/// isn't text is reported and skipped, so that one bad line doesn't stop the keyboard working.
+fn forward_lines(reader: impl BufRead, sender: &Sender<Input>) {
     for line in reader.lines() {
-        let Ok(line) = line else { break };
-        if sender.send(line).is_err() {
+        let input = match line {
+            Ok(line) => parse_line(&line),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Input::Message(format!("unreadable line ignored: {error}"))
+            }
+            // Anything else would probably just happen again.
+            Err(_) => break,
+        };
+        if sender.send(input).is_err() {
             break;
         }
     }
@@ -462,18 +506,67 @@ mod tests {
     }
 
     #[test]
+    fn a_line_becomes_a_request_or_a_message() {
+        let arm = Input::Request(Request::Command(Command::arm()));
+        assert_eq!(parse_line("arm"), arm);
+        let stop = Input::Request(Request::Fly(Movement::Stop));
+        assert_eq!(parse_line("stop"), stop);
+        let fly = Input::Request(Request::Mission(MissionRequest::Fly));
+        assert_eq!(parse_line("mission fly"), fly);
+        assert_eq!(parse_line(" help "), Input::Message(HELP.to_string()));
+        let unknown = Input::Message("unknown command: dance (type help)".to_string());
+        assert_eq!(parse_line("dance"), unknown);
+        assert!(matches!(parse_line("move"), Input::Message(usage) if usage.starts_with("usage")));
+    }
+
+    #[test]
+    fn a_movement_is_written_the_way_it_is_typed() {
+        for line in [
+            "goto -37.5 144.5",
+            "goto -37.5 144.5 20",
+            "move east 2.5 10",
+            "stop",
+        ] {
+            let movement = parse_movement(line).expect(line).expect(line);
+            assert_eq!(movement.to_string(), line);
+        }
+    }
+
+    #[test]
     fn typed_lines_arrive_in_order_and_then_the_channel_closes() {
         let input = spawn_input("arm\nland\n".as_bytes());
-        assert_eq!(input.recv(), Ok("arm".to_string()));
-        assert_eq!(input.recv(), Ok("land".to_string()));
+        assert_eq!(input.recv(), Ok(parse_line("arm")));
+        assert_eq!(input.recv(), Ok(parse_line("land")));
         assert!(input.recv().is_err());
     }
 
     #[test]
-    fn unreadable_input_stops_the_reading() {
+    fn a_line_that_is_not_text_is_reported_and_skipped() {
         let (sender, receiver) = mpsc::channel();
         forward_lines(&b"arm\n\xff\nland\n"[..], &sender);
-        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), ["arm"]);
+        let received: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0], parse_line("arm"));
+        assert!(
+            matches!(&received[1], Input::Message(text) if text.starts_with("unreadable line"))
+        );
+        assert_eq!(received[2], parse_line("land"));
+    }
+
+    #[test]
+    fn a_failing_reader_stops_the_reading() {
+        /// Fails every read, as a broken keyboard would.
+        struct FakeReader;
+
+        impl io::Read for FakeReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        forward_lines(io::BufReader::new(FakeReader), &sender);
+        assert_eq!(receiver.try_iter().count(), 0);
     }
 
     #[test]

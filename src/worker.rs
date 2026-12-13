@@ -6,11 +6,11 @@ use std::thread;
 use crate::connect::serve_forever;
 use crate::console::LineWriter;
 use crate::fleet::VehicleAddress;
-use crate::station::Parts;
+use crate::station::{Input, Parts};
 use crate::vehicle::{Vehicle, VehicleState};
 
 /// Starts a station which connects to the vehicle at `address` and keeps trying until the program
-/// ends. Send typed command lines to the returned sender.
+/// ends. Tell it what to do through the returned sender.
 ///
 /// `on_state` is given the vehicle's state and whether the link is up, and `on_line` each line of
 /// text the station prints. Both are called on the station's thread. The vehicle is made there too,
@@ -20,7 +20,7 @@ pub fn spawn_station(
     make_vehicle: fn() -> Box<dyn Vehicle>,
     on_state: impl FnMut(&VehicleState, bool) + Send + 'static,
     on_line: impl FnMut(String) + Send + 'static,
-) -> Sender<String> {
+) -> Sender<Input> {
     let (commands, input) = mpsc::channel();
     let host = address.host.clone();
     let port = address.port;
@@ -48,7 +48,7 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(5);
 
     struct Station {
-        commands: Sender<String>,
+        commands: Sender<Input>,
         lines: Receiver<String>,
         states: Receiver<bool>,
         /// The vehicle's end of the connection, kept open for the test.
@@ -100,11 +100,17 @@ mod tests {
         let alpha = connected_station("alpha");
         let bravo = connected_station("bravo");
 
-        alpha.commands.send("for alpha".to_string()).expect("open");
-        bravo.commands.send("for bravo".to_string()).expect("open");
+        alpha
+            .commands
+            .send(Input::Message("for alpha".to_string()))
+            .expect("open");
+        bravo
+            .commands
+            .send(Input::Message("for bravo".to_string()))
+            .expect("open");
 
-        let alpha_saw = alpha.lines_until("unknown command: for alpha (type help)");
-        let bravo_saw = bravo.lines_until("unknown command: for bravo (type help)");
+        let alpha_saw = alpha.lines_until("for alpha");
+        let bravo_saw = bravo.lines_until("for bravo");
         assert!(!alpha_saw.iter().any(|line| line.contains("for bravo")));
         assert!(!bravo_saw.iter().any(|line| line.contains("for alpha")));
     }

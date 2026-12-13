@@ -1,9 +1,9 @@
 //! The egui windows for the ground station, built only with the `gui` feature: one per vehicle.
 //!
 //! Each vehicle has its own station, on its own thread (see `worker`), which runs exactly as it
-//! does for the console: its window sends it typed command lines, and gets back the text it prints and a copy of
-//! the vehicle state ten times a second. Every button just builds a command line, so a window needs
-//! no logic of its own for commands. Nothing is shared between vehicles.
+//! does for the console: its window sends it requests, and gets back the text it prints and a copy
+//! of the vehicle state ten times a second. The buttons build requests directly; only the text box
+//! goes through the console's parser. Nothing is shared between vehicles.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +12,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use eframe::egui::{self, Color32, Pos2, Stroke, Vec2, ViewportId};
 
+use crate::console::{go_to_point, parse_line};
 use crate::fleet::VehicleAddress;
-use crate::vehicle::{MOVE_SECONDS, MOVE_SPEED_MPS, TAKEOFF_ALTITUDE_M, Vehicle, VehicleState};
+use crate::station::Input;
+use crate::vehicle::{
+    Command, Direction, FlightMode, MOVE_SECONDS, MOVE_SPEED_MPS, MissionRequest, Movement,
+    Request, TAKEOFF_ALTITUDE_M, Vehicle, VehicleState,
+};
 use crate::worker::spawn_station;
 
 const LOG_LINES: usize = 500;
@@ -22,8 +27,22 @@ const INDICATOR_RADIUS: f32 = 90.0;
 const PITCH_SPAN_DEG: f32 = 45.0;
 const ARC_STEPS: usize = 48;
 
-const DIRECTIONS: [&str; 6] = ["north", "south", "east", "west", "up", "down"];
-const MODES: [&str; 6] = ["guided", "loiter", "auto", "brake", "stabilize", "rtl"];
+const DIRECTIONS: [Direction; 6] = [
+    Direction::North,
+    Direction::South,
+    Direction::East,
+    Direction::West,
+    Direction::Up,
+    Direction::Down,
+];
+const MODES: [FlightMode; 6] = [
+    FlightMode::Guided,
+    FlightMode::Loiter,
+    FlightMode::Auto,
+    FlightMode::Brake,
+    FlightMode::Stabilize,
+    FlightMode::Rtl,
+];
 
 /// What the station thread last reported about the vehicle.
 #[derive(Debug, Default, Clone)]
@@ -62,7 +81,7 @@ struct VehiclePanel {
     name: String,
     snapshots: Receiver<Snapshot>,
     lines: Receiver<String>,
-    commands: Sender<String>,
+    commands: Sender<Input>,
     latest: Snapshot,
     log: VecDeque<String>,
     form: Form,
@@ -127,39 +146,47 @@ impl VehiclePanel {
         }
     }
 
-    fn send(&self, line: String) {
+    fn send(&self, input: Input) {
         // Fails only when the station thread has gone, and there is nothing useful to do then.
-        let _ = self.commands.send(line);
+        let _ = self.commands.send(input);
+    }
+
+    fn ask(&self, request: Request) {
+        self.send(Input::Request(request));
     }
 
     fn command_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Commands");
         ui.add_enabled_ui(self.latest.link_ok, |ui| {
             ui.horizontal(|ui| {
-                self.button(ui, "Arm", "arm");
-                self.button(ui, "Disarm", "disarm");
+                self.command_button(ui, "Arm", Command::arm());
+                self.command_button(ui, "Disarm", Command::disarm());
             });
             ui.horizontal(|ui| {
-                if ui.button("Take off").clicked() {
-                    self.send(takeoff_line(self.form.takeoff_m));
+                if ui.button("Take off").clicked()
+                    && let Some(command) = Command::takeoff(to_tenths(self.form.takeoff_m))
+                {
+                    self.ask(Request::Command(command));
                 }
                 ui.add(
                     egui::DragValue::new(&mut self.form.takeoff_m)
                         .range(TAKEOFF_ALTITUDE_M)
+                        .fixed_decimals(1)
                         .suffix(" m"),
                 );
             });
             ui.horizontal(|ui| {
-                self.button(ui, "Land", "land");
-                self.button(ui, "Pause", "pause");
-                self.button(ui, "Resume", "resume");
+                self.command_button(ui, "Land", Command::land());
+                self.command_button(ui, "Pause", Command::pause());
+                self.command_button(ui, "Resume", Command::resume());
             });
 
             ui.separator();
             ui.label("Mode");
             ui.horizontal_wrapped(|ui| {
                 for mode in MODES {
-                    self.button(ui, mode, mode);
+                    let label = mode.to_string().to_lowercase();
+                    self.command_button(ui, &label, Command::set_mode(mode));
                 }
             });
 
@@ -176,7 +203,7 @@ impl VehiclePanel {
                 ui.add(egui::TextEdit::singleline(&mut self.form.height).desired_width(40.0));
                 ui.label("m");
                 if ui.button("Go").clicked() {
-                    self.send(goto_line(
+                    self.send(go_to_input(
                         &self.form.latitude,
                         &self.form.longitude,
                         &self.form.height,
@@ -207,26 +234,33 @@ impl VehiclePanel {
             });
             ui.horizontal_wrapped(|ui| {
                 for direction in DIRECTIONS {
-                    if ui.button(direction).clicked() {
-                        self.send(move_line(direction, self.form.speed_mps, self.form.seconds));
-                    }
+                    let movement = move_movement(direction, self.form.speed_mps, self.form.seconds);
+                    self.request_button(ui, &direction.to_string(), Request::Fly(movement));
                 }
             });
-            self.button(ui, "Stop", "stop");
+            self.request_button(ui, "Stop", Request::Fly(Movement::Stop));
 
             ui.separator();
             ui.label("Mission");
             ui.horizontal(|ui| {
-                self.button(ui, "Upload square", "mission square");
-                self.button(ui, "Show", "mission show");
-                self.button(ui, "Fly", "mission fly");
+                let square = MissionRequest::Square {
+                    side_m: MissionRequest::DEFAULT_SQUARE_SIDE_M,
+                    altitude_m: MissionRequest::DEFAULT_SQUARE_ALTITUDE_M,
+                };
+                self.request_button(ui, "Upload square", Request::Mission(square));
+                self.request_button(ui, "Show", Request::Mission(MissionRequest::Show));
+                self.request_button(ui, "Fly", Request::Mission(MissionRequest::Fly));
             });
         });
     }
 
-    fn button(&self, ui: &mut egui::Ui, label: &str, line: &str) {
+    fn command_button(&self, ui: &mut egui::Ui, label: &str, command: Command) {
+        self.request_button(ui, label, Request::Command(command));
+    }
+
+    fn request_button(&self, ui: &mut egui::Ui, label: &str, request: Request) {
         if ui.button(label).clicked() {
-            self.send(line.to_string());
+            self.ask(request);
         }
     }
 
@@ -248,7 +282,7 @@ impl VehiclePanel {
         if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             let line = std::mem::take(&mut self.form.typed);
             if !line.trim().is_empty() {
-                self.send(line);
+                self.send(parse_line(&line));
             }
             response.request_focus();
         }
@@ -416,24 +450,30 @@ fn is_status_line(line: &str) -> bool {
     line.contains(" | GPS ")
 }
 
-/// The command line for the take-off button.
-pub fn takeoff_line(height_m: f32) -> String {
-    format!("takeoff {height_m:.0}")
+/// What the go-to form asks for. A blank height means "stay at this height".
+pub fn go_to_input(latitude: &str, longitude: &str, height: &str) -> Input {
+    let height = Some(height).filter(|text| !text.trim().is_empty());
+    match go_to_point(latitude, longitude, height) {
+        Some(movement) => Input::Request(Request::Fly(movement)),
+        None => Input::Message(
+            "go to needs a latitude and a longitude in degrees; height is optional".to_string(),
+        ),
+    }
 }
 
-/// The command line for the go-to form. Blank height means "stay at this height".
-pub fn goto_line(latitude: &str, longitude: &str, height: &str) -> String {
-    let words = ["goto", latitude.trim(), longitude.trim(), height.trim()];
-    words
-        .into_iter()
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+/// A number as a box with one decimal place shows it. egui displays a typed value rounded but keeps
+/// all of its digits, so round before sending it.
+fn to_tenths(value: f32) -> f32 {
+    (value * 10.0).round() / 10.0
 }
 
-/// The command line for a move button.
-pub fn move_line(direction: &str, speed_mps: f32, seconds: f32) -> String {
-    format!("move {direction} {speed_mps:.1} {seconds:.0}")
+/// What a move button asks for, to the precision the form shows.
+pub fn move_movement(direction: Direction, speed_mps: f32, seconds: f32) -> Movement {
+    Movement::Move {
+        direction,
+        metres_per_second: to_tenths(speed_mps),
+        seconds: seconds.round(),
+    }
 }
 
 /// Label and value for each row of the telemetry readout.
@@ -551,31 +591,44 @@ fn attitude_indicator(ui: &mut egui::Ui, state: &VehicleState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::{parse, parse_movement};
     use crate::vehicle::Position;
 
     #[test]
-    fn every_button_builds_a_line_the_console_understands() {
-        assert!(parse(&takeoff_line(10.0)).is_some());
-        for mode in MODES {
-            assert!(parse(mode).is_some(), "{mode}");
-        }
-        for line in ["arm", "disarm", "land", "pause", "resume"] {
-            assert!(parse(line).is_some(), "{line}");
-        }
-        for direction in DIRECTIONS {
-            let line = move_line(direction, 2.0, 5.0);
-            assert!(matches!(parse_movement(&line), Some(Ok(_))), "{line}");
-        }
-        assert!(matches!(parse_movement("stop"), Some(Ok(_))));
+    fn the_go_to_form_takes_a_point_with_or_without_a_height() {
+        let go = |height_m| {
+            Input::Request(Request::Fly(Movement::GoTo {
+                latitude_deg: -37.8,
+                longitude_deg: 144.9,
+                height_m,
+            }))
+        };
+        assert_eq!(go_to_input(" -37.8 ", "144.9", ""), go(None));
+        assert_eq!(go_to_input("-37.8", "144.9", " 20 "), go(Some(20.0)));
     }
 
     #[test]
-    fn the_go_to_form_leaves_out_a_blank_height() {
-        assert_eq!(goto_line(" -37.8 ", "144.9", ""), "goto -37.8 144.9");
-        assert_eq!(goto_line("-37.8", "144.9", "20"), "goto -37.8 144.9 20");
-        let line = goto_line("-37.8", "144.9", "20");
-        assert!(matches!(parse_movement(&line), Some(Ok(_))));
+    fn a_blank_field_is_never_filled_by_the_next_one() {
+        for (latitude, longitude, height) in [
+            ("-37.8", "", "20"),
+            ("", "30", "20"),
+            ("-37,8", "144.9", ""),
+        ] {
+            let input = go_to_input(latitude, longitude, height);
+            assert!(matches!(input, Input::Message(_)), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_take_off_height_keeps_one_decimal_place() {
+        assert_eq!(to_tenths(1.5), 1.5);
+        assert_eq!(to_tenths(1.54), 1.5);
+        assert_eq!(to_tenths(10.0), 10.0);
+    }
+
+    #[test]
+    fn a_move_is_rounded_to_what_the_form_shows() {
+        let movement = move_movement(Direction::East, 2.04, 4.6);
+        assert_eq!(movement.to_string(), "move east 2 5");
     }
 
     #[test]

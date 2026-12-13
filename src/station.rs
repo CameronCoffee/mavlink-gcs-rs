@@ -1,4 +1,4 @@
-//! Serves one connection: passes what the user types to the vehicle, and shows what it says back.
+//! Serves one connection: passes what the operator asks to the vehicle, and shows what it says back.
 //! It knows nothing about how the vehicle is spoken to. Everything it uses is passed in, so tests can
 //! control all of it.
 
@@ -6,8 +6,8 @@ use std::io::{self, Write};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use crate::console::{HELP, parse, parse_mission, parse_movement, status_line};
-use crate::vehicle::{ByteStream, Event, MissionRequest, Vehicle, VehicleState};
+use crate::console::status_line;
+use crate::vehicle::{ByteStream, Event, MissionRequest, Request, Vehicle, VehicleState};
 
 const STATUS_PERIOD: Duration = Duration::from_secs(1);
 const PUBLISH_PERIOD: Duration = Duration::from_millis(100);
@@ -22,12 +22,20 @@ pub struct Parts {
 
 pub type StateObserver = Box<dyn FnMut(&VehicleState, bool)>;
 
+/// What a front end sends to the station.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Request(Request),
+    /// Text to show as it is, such as help or why something typed wasn't understood.
+    Message(String),
+}
+
 /// Serves one connection until it fails, so it only ever returns an error. Before returning, it
 /// cancels anything unfinished and says what was cancelled.
 pub fn run(
     stream: Box<dyn ByteStream>,
     parts: &mut Parts,
-    input: &Receiver<String>,
+    input: &Receiver<Input>,
     clock: impl FnMut() -> Instant,
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -39,7 +47,7 @@ pub fn run(
 fn serve(
     stream: Box<dyn ByteStream>,
     parts: &mut Parts,
-    input: &Receiver<String>,
+    input: &Receiver<Input>,
     mut clock: impl FnMut() -> Instant,
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -55,8 +63,11 @@ fn serve(
         polled?;
 
         let now = clock();
-        while let Ok(line) = input.try_recv() {
-            obey(&line, vehicle, now, out)?;
+        while let Ok(next) = input.try_recv() {
+            match next {
+                Input::Request(request) => obey(request, vehicle, now, out)?,
+                Input::Message(text) => writeln!(out, "{text}")?,
+            }
         }
 
         if now >= next_publish {
@@ -76,46 +87,34 @@ fn serve(
     }
 }
 
-/// Carries out one typed line.
+/// Carries out one request.
 fn obey(
-    line: &str,
+    request: Request,
     vehicle: &mut dyn Vehicle,
     now: Instant,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let mut events = Vec::new();
-    if line.trim() == "help" {
-        writeln!(out, "{HELP}")?;
-    } else if let Some(movement) = parse_movement(line) {
-        let started = match movement {
-            Ok(movement) => vehicle.fly(movement, now)?,
-            Err(usage) => Err(usage),
-        };
-        match started {
-            Ok(()) => writeln!(out, "sent {line}")?,
+    match request {
+        Request::Fly(movement) => match vehicle.fly(movement, now)? {
+            Ok(()) => writeln!(out, "sent {movement}")?,
             Err(refusal) => writeln!(out, "{refusal}")?,
+        },
+        Request::Mission(mission) => {
+            vehicle.halt(); // anything else asked for takes over
+            match vehicle.mission(mission, now, &mut events)? {
+                Ok(()) if mission == MissionRequest::Fly => writeln!(out, "flying the mission")?,
+                Ok(()) => {}
+                Err(refusal) => writeln!(out, "{refusal}")?,
+            }
         }
-    } else if let Some(request) = parse_mission(line) {
-        vehicle.halt(); // anything else typed takes over
-        let started = match request {
-            Ok(request) => vehicle
-                .mission(request, now, &mut events)?
-                .map(|()| request),
-            Err(usage) => Err(usage),
-        };
-        match started {
-            Ok(MissionRequest::Fly) => writeln!(out, "flying the mission")?,
-            Ok(_) => {}
-            Err(refusal) => writeln!(out, "{refusal}")?,
+        Request::Command(command) => {
+            vehicle.halt();
+            match vehicle.command(command, now, &mut events)? {
+                Ok(()) => writeln!(out, "sending {}", command.label())?,
+                Err(refusal) => writeln!(out, "{refusal}")?,
+            }
         }
-    } else if let Some(command) = parse(line) {
-        vehicle.halt();
-        match vehicle.command(command, now, &mut events)? {
-            Ok(()) => writeln!(out, "sending {}", command.label())?,
-            Err(refusal) => writeln!(out, "{refusal}")?,
-        }
-    } else {
-        writeln!(out, "unknown command: {line} (type help)")?;
     }
     print(&mut events, out)
 }
@@ -137,6 +136,7 @@ fn abandon(parts: &mut Parts, out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::console::{HELP, parse_line};
     use crate::vehicle::{Command, Movement};
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -252,7 +252,7 @@ mod tests {
         };
         let (sender, input) = mpsc::channel();
         for line in lines {
-            sender.send(line.to_string()).expect("receiver is alive");
+            sender.send(parse_line(line)).expect("receiver is alive");
         }
         let mut printed = Vec::new();
         let stream = Box::new(Cursor::new(Vec::new()));

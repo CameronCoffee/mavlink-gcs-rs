@@ -353,6 +353,59 @@ pub enum MissionRequest {
     Fly,
 }
 
+/// Something the operator wants done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Request {
+    Command(Command),
+    Fly(Movement),
+    Mission(MissionRequest),
+}
+
+impl MissionRequest {
+    /// The square that is flown if no size is given.
+    pub const DEFAULT_SQUARE_SIDE_M: f32 = 40.0;
+    pub const DEFAULT_SQUARE_ALTITUDE_M: f32 = 15.0;
+}
+
+impl fmt::Display for Direction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Direction::North => "north",
+            Direction::South => "south",
+            Direction::East => "east",
+            Direction::West => "west",
+            Direction::Up => "up",
+            Direction::Down => "down",
+        };
+        write!(formatter, "{name}")
+    }
+}
+
+/// Written the way it would be typed, so the operator can read back what was sent.
+impl fmt::Display for Movement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Movement::GoTo {
+                latitude_deg,
+                longitude_deg,
+                height_m,
+            } => {
+                write!(formatter, "goto {latitude_deg} {longitude_deg}")?;
+                match height_m {
+                    Some(height) => write!(formatter, " {height}"),
+                    None => Ok(()),
+                }
+            }
+            Movement::Move {
+                direction,
+                metres_per_second,
+                seconds,
+            } => write!(formatter, "move {direction} {metres_per_second} {seconds}"),
+            Movement::Stop => write!(formatter, "stop"),
+        }
+    }
+}
+
 /// Latest known state, in display units. `None` means "not received, or unknown to the vehicle".
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct VehicleState {

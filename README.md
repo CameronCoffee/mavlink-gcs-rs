@@ -63,7 +63,7 @@ Wait for `LINK OK` and a 3D GPS fix, then type `guided`, `arm` and `takeoff 10`.
 
 An [egui](https://github.com/emilk/egui) program shows the same telemetry, with an attitude indicator,
 buttons for the commands, and a log. It is behind the `gui` feature, so the default build does not
-compile it. Each button sends a typed command line, so the window adds no command logic of its own.
+compile it. The buttons and the console parser both produce the same `Request` values.
 
 ```
 cargo run --features gui --bin mavlink-gcs-gui                  # needs a desktop: Rust on the host
