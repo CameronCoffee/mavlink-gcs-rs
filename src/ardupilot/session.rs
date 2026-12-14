@@ -14,13 +14,14 @@ const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 const AUTOPILOT_COMPONENT: u8 = 1;
 
 /// Message id and rate in Hz of each telemetry stream we ask the vehicle for.
-const STREAMS: [(u32, f32); 6] = [
-    (33, 4.0), // GLOBAL_POSITION_INT
-    (30, 4.0), // ATTITUDE
-    (74, 4.0), // VFR_HUD
-    (1, 1.0),  // SYS_STATUS
-    (24, 1.0), // GPS_RAW_INT
-    (42, 1.0), // MISSION_CURRENT
+const STREAMS: [(u32, f32); 7] = [
+    (33, 4.0),  // GLOBAL_POSITION_INT
+    (30, 4.0),  // ATTITUDE
+    (74, 4.0),  // VFR_HUD
+    (1, 1.0),   // SYS_STATUS
+    (24, 1.0),  // GPS_RAW_INT
+    (42, 1.0),  // MISSION_CURRENT
+    (245, 2.0), // EXTENDED_SYS_STATE
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,10 +48,16 @@ struct SessionImpl {
 pub trait Session {
     fn telemetry(&self) -> &dyn Telemetry;
 
-    /// A new connection: the vehicle may have restarted, so ask for the streams again.
+    /// A new connection: nothing is known to be true of whatever is on it, so follow no vehicle
+    /// until one is heard, then ask it for the streams again.
     fn reconnected(&mut self);
 
-    fn receive(&mut self, header: &MavHeader, message: &MavMessage, now: Instant);
+    /// The connection has gone. Says so if the link was up.
+    fn disconnected(&mut self) -> Option<LinkChange>;
+
+    /// Returns something to tell the operator, if there is anything.
+    fn receive(&mut self, header: &MavHeader, message: &MavMessage, now: Instant)
+    -> Option<String>;
 
     fn tick(&mut self, now: Instant) -> Tick;
 }
@@ -70,11 +77,23 @@ impl Session for SessionImpl {
     }
 
     fn reconnected(&mut self) {
-        self.streams_requested = false;
+        self.disconnected();
+        self.next_heartbeat = None;
     }
 
-    fn receive(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) {
-        self.telemetry.handle(header, message, now);
+    fn disconnected(&mut self) -> Option<LinkChange> {
+        self.telemetry.unlock();
+        self.streams_requested = false;
+        std::mem::take(&mut self.link_was_ok).then_some(LinkChange::Down)
+    }
+
+    fn receive(
+        &mut self,
+        header: &MavHeader,
+        message: &MavMessage,
+        now: Instant,
+    ) -> Option<String> {
+        self.telemetry.handle(header, message, now)
     }
 
     fn tick(&mut self, now: Instant) -> Tick {
@@ -206,6 +225,23 @@ mod tests {
         session.tick(start);
 
         session.reconnected();
+        assert_eq!(
+            stream_requests(&session.tick(start)),
+            0,
+            "nothing heard yet"
+        );
+        hear_vehicle(session.as_mut(), start);
         assert_eq!(stream_requests(&session.tick(start)), STREAMS.len());
+    }
+
+    #[test]
+    fn a_lost_connection_is_a_lost_link_only_if_it_was_up() {
+        let mut session = make_session(make_telemetry());
+        let start = Instant::now();
+        assert_eq!(session.disconnected(), None);
+        hear_vehicle(session.as_mut(), start);
+        session.tick(start);
+        assert_eq!(session.disconnected(), Some(LinkChange::Down));
+        assert_eq!(session.tick(start).link, None, "not reported twice");
     }
 }

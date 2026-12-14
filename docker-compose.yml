@@ -1,11 +1,11 @@
 services:
-  # ArduPilot simulator. Uses the same image and ports as the C++ mavlink-gcs project, so run
-  # only one of the two simulators at a time.
+  # ArduPilot simulator. Uses the same ports as the C++ mavlink-gcs project, so run only one of
+  # the two simulators at a time.
   sitl:
     build:
       context: ./sim
       dockerfile: copter.Dockerfile
-    image: mavlink-gcs/ardupilot-sitl:copter-4.5
+    image: mavlink-gcs/ardupilot-sitl:copter-4.5.7
     # Localhost only: MAVLink is unauthenticated and unencrypted by default.
     ports:
       - "127.0.0.1:5760:5760"

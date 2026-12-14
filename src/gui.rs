@@ -1,27 +1,33 @@
 //! The egui windows for the ground station, built only with the `gui` feature: one per vehicle.
 //!
 //! Each vehicle has its own station, on its own thread (see `worker`), which runs exactly as it
-//! does for the console: its window sends it requests, and gets back the text it prints and a copy
-//! of the vehicle state ten times a second. The buttons build requests directly; only the text box
+//! does for the console. The stations are started by the caller: each window sends its station
+//! requests, and gets back the text it prints and a copy of the vehicle state ten times a second. The buttons build requests directly; only the text box
 //! goes through the console's parser. Nothing is shared between vehicles.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, Pos2, Stroke, Vec2, ViewportId};
 
 use crate::console::{go_to_point, parse_line};
-use crate::fleet::VehicleAddress;
+use crate::fleet::{VehicleAddress, host_and_port};
+use crate::flight_log::stamped;
 use crate::station::Input;
 use crate::vehicle::{
     Command, Direction, FlightMode, MOVE_SECONDS, MOVE_SPEED_MPS, MissionRequest, Movement,
-    Request, TAKEOFF_ALTITUDE_M, Vehicle, VehicleState,
+    OutOfRange, Request, TAKEOFF_ALTITUDE_M, VehicleState,
 };
-use crate::worker::spawn_station;
+use crate::worker::{Snapshot, StationHandle};
 
 const LOG_LINES: usize = 500;
+/// How often a window looks at the age of what it shows, when nothing else repaints it.
+const STALE_CHECK: Duration = Duration::from_millis(250);
+/// How long the question stays up after Fly is pressed.
+const CONFIRM_FOR: Duration = Duration::from_secs(5);
+
 const INDICATOR_RADIUS: f32 = 90.0;
 /// How many degrees of pitch move the horizon by the indicator's whole radius.
 const PITCH_SPAN_DEG: f32 = 45.0;
@@ -35,21 +41,12 @@ const DIRECTIONS: [Direction; 6] = [
     Direction::Up,
     Direction::Down,
 ];
-const MODES: [FlightMode; 6] = [
+const MODES: [FlightMode; 4] = [
     FlightMode::Guided,
     FlightMode::Loiter,
     FlightMode::Auto,
-    FlightMode::Brake,
     FlightMode::Stabilize,
-    FlightMode::Rtl,
 ];
-
-/// What the station thread last reported about the vehicle.
-#[derive(Debug, Default, Clone)]
-pub struct Snapshot {
-    pub state: VehicleState,
-    pub link_ok: bool,
-}
 
 /// The values typed or dragged into the command forms.
 struct Form {
@@ -76,95 +73,69 @@ impl Default for Form {
     }
 }
 
-/// What one vehicle's window shows, and the channels to its station thread.
+/// What one vehicle's window shows, and its station.
 struct VehiclePanel {
-    name: String,
-    snapshots: Receiver<Snapshot>,
-    lines: Receiver<String>,
-    commands: Sender<Input>,
+    station: StationHandle,
     latest: Snapshot,
     log: VecDeque<String>,
     form: Form,
+    /// When Fly was pressed, until it is confirmed or given up.
+    asked_to_fly: Option<Instant>,
 }
 
 impl VehiclePanel {
-    /// Starts the station thread, which connects to the vehicle and keeps trying. `viewport` is
-    /// the window to repaint when there is something new.
-    fn start(
-        ctx: egui::Context,
-        viewport: ViewportId,
-        address: VehicleAddress,
-        make_vehicle: fn() -> Box<dyn Vehicle>,
-    ) -> Self {
-        let (snapshot_sender, snapshots) = mpsc::channel();
-        let (line_sender, lines) = mpsc::channel();
-
-        let repaint = ctx.clone();
-        let commands = spawn_station(
-            &address,
-            make_vehicle,
-            move |state, link_ok| {
-                let snapshot = Snapshot {
-                    state: state.clone(),
-                    link_ok,
-                };
-                if snapshot_sender.send(snapshot).is_ok() {
-                    repaint.request_repaint_of(viewport);
-                }
-            },
-            move |line| {
-                if line_sender.send(line).is_ok() {
-                    ctx.request_repaint_of(viewport);
-                }
-            },
-        );
-        let name = address.name;
-
+    fn new(station: StationHandle) -> Self {
         Self {
-            name,
-            snapshots,
-            lines,
-            commands,
+            station,
             latest: Snapshot::default(),
             log: VecDeque::new(),
             form: Form::default(),
+            asked_to_fly: None,
         }
     }
 
     fn receive(&mut self) {
-        while let Ok(snapshot) = self.snapshots.try_recv() {
+        while let Ok(snapshot) = self.station.snapshots.try_recv() {
             self.latest = snapshot;
         }
-        while let Ok(line) = self.lines.try_recv() {
-            // The status line repeats the readout, so keep it out of the log.
-            if !is_status_line(&line) {
-                self.log.push_back(line);
-            }
+        while let Ok(line) = self.station.lines.try_recv() {
+            self.log.push_back(line);
         }
         while self.log.len() > LOG_LINES {
             self.log.pop_front();
         }
     }
 
-    fn send(&self, input: Input) {
-        // Fails only when the station thread has gone, and there is nothing useful to do then.
-        let _ = self.commands.send(input);
+    fn send(&mut self, input: Input) {
+        // Fails only when the station thread has gone.
+        if self.station.commands.send(input).is_err() {
+            let gone = "the station has stopped: NOT SENT";
+            self.log.push_back(stamped(SystemTime::now(), gone));
+        }
     }
 
-    fn ask(&self, request: Request) {
+    fn ask(&mut self, request: Request) {
         self.send(Input::Request(request));
     }
 
     fn command_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Commands");
-        ui.add_enabled_ui(self.latest.link_ok, |ui| {
+        // Never disabled: the vehicle may hear this station when the station can't hear it.
+        ui.horizontal(|ui| {
+            self.request_button(ui, "Stop", Request::Fly(Movement::Stop));
+            self.command_button(ui, "Brake", Command::set_mode(FlightMode::Brake));
+            self.command_button(ui, "Land", Command::land());
+            self.command_button(ui, "RTL", Command::set_mode(FlightMode::Rtl));
+        });
+        ui.separator();
+        ui.add_enabled_ui(self.latest.live(Instant::now()), |ui| {
             ui.horizontal(|ui| {
                 self.command_button(ui, "Arm", Command::arm());
                 self.command_button(ui, "Disarm", Command::disarm());
             });
             ui.horizontal(|ui| {
                 if ui.button("Take off").clicked()
-                    && let Some(command) = Command::takeoff(to_tenths(self.form.takeoff_m))
+                    && let Ok(command) = Command::takeoff(to_tenths(self.form.takeoff_m))
                 {
                     self.ask(Request::Command(command));
                 }
@@ -176,7 +147,6 @@ impl VehiclePanel {
                 );
             });
             ui.horizontal(|ui| {
-                self.command_button(ui, "Land", Command::land());
                 self.command_button(ui, "Pause", Command::pause());
                 self.command_button(ui, "Resume", Command::resume());
             });
@@ -193,14 +163,11 @@ impl VehiclePanel {
             ui.separator();
             ui.label("Go to (GUIDED)");
             ui.horizontal(|ui| {
-                ui.label("lat");
-                ui.add(egui::TextEdit::singleline(&mut self.form.latitude).desired_width(80.0));
-                ui.label("lon");
-                ui.add(egui::TextEdit::singleline(&mut self.form.longitude).desired_width(80.0));
+                labelled_box(ui, "lat", &mut self.form.latitude, 80.0);
+                labelled_box(ui, "lon", &mut self.form.longitude, 80.0);
             });
             ui.horizontal(|ui| {
-                ui.label("height");
-                ui.add(egui::TextEdit::singleline(&mut self.form.height).desired_width(40.0));
+                labelled_box(ui, "height", &mut self.form.height, 40.0);
                 ui.label("m");
                 if ui.button("Go").clicked() {
                     self.send(go_to_input(
@@ -234,31 +201,59 @@ impl VehiclePanel {
             });
             ui.horizontal_wrapped(|ui| {
                 for direction in DIRECTIONS {
-                    let movement = move_movement(direction, self.form.speed_mps, self.form.seconds);
-                    self.request_button(ui, &direction.to_string(), Request::Fly(movement));
+                    let (speed, seconds) = (self.form.speed_mps, self.form.seconds);
+                    // The boxes keep to the ranges, so the numbers are always accepted.
+                    if let Ok(movement) = move_movement(direction, speed, seconds) {
+                        self.request_button(ui, &direction.to_string(), Request::Fly(movement));
+                    }
                 }
             });
-            self.request_button(ui, "Stop", Request::Fly(Movement::Stop));
 
             ui.separator();
             ui.label("Mission");
             ui.horizontal(|ui| {
-                let square = MissionRequest::Square {
-                    side_m: MissionRequest::DEFAULT_SQUARE_SIDE_M,
-                    altitude_m: MissionRequest::DEFAULT_SQUARE_ALTITUDE_M,
-                };
+                let square = MissionRequest::default_square();
                 self.request_button(ui, "Upload square", Request::Mission(square));
                 self.request_button(ui, "Show", Request::Mission(MissionRequest::Show));
-                self.request_button(ui, "Fly", Request::Mission(MissionRequest::Fly));
+                if ui.button("Fly").clicked() {
+                    self.asked_to_fly = Some(Instant::now());
+                }
             });
+            self.confirm_fly(ui);
         });
     }
 
-    fn command_button(&self, ui: &mut egui::Ui, label: &str, command: Command) {
+    /// Flying a mission arms the vehicle and takes off, so it takes two presses. The second button
+    /// is on a row of its own, so that a double click on the first doesn't reach it.
+    fn confirm_fly(&mut self, ui: &mut egui::Ui) {
+        let asked = self
+            .asked_to_fly
+            .is_some_and(|at| at.elapsed() < CONFIRM_FOR);
+        if !asked {
+            return;
+        }
+        // An armed vehicle isn't armed again: the mission takes over from what it is doing.
+        let go = if self.latest.state.armed {
+            "Start mission"
+        } else {
+            "Arm and fly"
+        };
+        ui.horizontal(|ui| {
+            if ui.button(go).clicked() {
+                self.asked_to_fly = None;
+                self.ask(Request::Mission(MissionRequest::Fly));
+            }
+            if ui.button("Cancel").clicked() {
+                self.asked_to_fly = None;
+            }
+        });
+    }
+
+    fn command_button(&mut self, ui: &mut egui::Ui, label: &str, command: Command) {
         self.request_button(ui, label, Request::Command(command));
     }
 
-    fn request_button(&self, ui: &mut egui::Ui, label: &str, request: Request) {
+    fn request_button(&mut self, ui: &mut egui::Ui, label: &str, request: Request) {
         if ui.button(label).clicked() {
             self.ask(request);
         }
@@ -282,7 +277,10 @@ impl VehiclePanel {
         if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             let line = std::mem::take(&mut self.form.typed);
             if !line.trim().is_empty() {
-                self.send(parse_line(&line));
+                self.send(match parse_line(&line) {
+                    Input::Quit => Input::Message("close the window to quit".to_string()),
+                    input => input,
+                });
             }
             response.request_focus();
         }
@@ -290,37 +288,48 @@ impl VehiclePanel {
 
     fn show(&mut self, ui: &mut egui::Ui) {
         self.receive();
+        // Data goes stale without anything arriving to cause a repaint.
+        ui.ctx().request_repaint_after(STALE_CHECK);
         // The name is part of each panel's id, so no two windows share what egui remembers.
-        let name = self.name.clone();
+        let name = self.station.address.name.clone();
         egui::Panel::bottom(("log", name.as_str()))
             .resizable(false)
             .show(ui, |ui| self.log_panel(ui));
         egui::Panel::left(("commands", name.as_str()))
             .resizable(false)
-            .show(ui, |ui| self.command_panel(ui));
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.command_panel(ui));
+            });
         egui::CentralPanel::default().show(ui, |ui| self.telemetry_panel(ui));
     }
 
     fn telemetry_panel(&self, ui: &mut egui::Ui) {
         let state = &self.latest.state;
+        let live = self.latest.live(Instant::now());
         ui.horizontal(|ui| {
-            ui.heading(&self.name);
-            let (text, colour) = if self.latest.link_ok {
+            ui.heading(&self.station.address.name);
+            let (text, colour) = if live {
                 ("LINK OK", Color32::LIGHT_GREEN)
             } else {
                 ("NO LINK", Color32::LIGHT_RED)
             };
             ui.colored_label(colour, text);
-            if self.latest.link_ok {
+            if live {
                 ui.strong(state.mode.to_string());
                 if state.armed {
                     ui.colored_label(Color32::LIGHT_RED, "ARMED");
                 } else {
                     ui.label("disarmed");
                 }
+                if state.low_battery() {
+                    ui.colored_label(Color32::LIGHT_RED, "LOW BATTERY");
+                }
             }
         });
         ui.separator();
+        if !live && self.latest.at.is_some() {
+            ui.colored_label(Color32::LIGHT_RED, "Last known values, not current");
+        }
         ui.horizontal(|ui| {
             egui::Grid::new("readout")
                 .num_columns(2)
@@ -328,7 +337,12 @@ impl VehiclePanel {
                 .show(ui, |ui| {
                     for (name, value) in readout(state) {
                         ui.label(name);
-                        ui.monospace(value);
+                        if name == "Battery" && state.low_battery() {
+                            let value = egui::RichText::new(value).monospace();
+                            ui.label(value.color(Color32::LIGHT_RED));
+                        } else {
+                            ui.monospace(value);
+                        }
                         ui.end_row();
                     }
                 });
@@ -339,12 +353,52 @@ impl VehiclePanel {
 }
 
 /// The size each window opens at.
-pub const WINDOW_SIZE: [f32; 2] = [820.0, 620.0];
+pub const WINDOW_SIZE: [f32; 2] = [820.0, 700.0];
 
 /// The first vehicle is shown in the program's main window, and each of the others in a window of
 /// its own.
 pub struct GcsApp {
     windows: Vec<VehicleWindow>,
+    quit: QuitGuard,
+}
+
+/// Asks before the program is closed while a vehicle is armed.
+#[derive(Default)]
+struct QuitGuard {
+    asking: bool,
+    confirmed: bool,
+}
+
+impl QuitGuard {
+    /// `armed` names the vehicles that were armed when last heard.
+    fn show(&mut self, ui: &mut egui::Ui, close_requested: bool, armed: &[&str]) {
+        if close_requested && !armed.is_empty() && !self.confirmed {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.asking = true;
+        }
+        self.asking &= !armed.is_empty();
+        if !self.asking {
+            return;
+        }
+        egui::Panel::top("quit").show(ui, |ui| {
+            let warning = format!(
+                "Armed: {}. Closing leaves it flying without this station.",
+                armed.join(", ")
+            );
+            ui.colored_label(Color32::LIGHT_RED, warning);
+            ui.horizontal(|ui| {
+                if ui.button("Stay").clicked() {
+                    self.asking = false;
+                }
+                if ui.button("Quit anyway").clicked() {
+                    self.confirmed = true;
+                    self.asking = false;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
 }
 
 struct VehicleWindow {
@@ -356,36 +410,33 @@ struct VehicleWindow {
 }
 
 impl GcsApp {
-    /// Starts a station for each vehicle.
-    pub fn start(
-        ctx: egui::Context,
-        fleet: Vec<VehicleAddress>,
-        make_vehicle: fn() -> Box<dyn Vehicle>,
-    ) -> Self {
-        let windows = fleet
+    /// Shows each station in the window it is paired with. The first must be paired with the main
+    /// window: see `viewport_for`.
+    pub fn new(stations: Vec<(ViewportId, StationHandle)>) -> Self {
+        let windows = stations
             .into_iter()
-            .enumerate()
-            .map(|(index, address)| {
-                let viewport = if index == 0 {
-                    ViewportId::ROOT
-                } else {
-                    ViewportId::from_hash_of(&address.name)
-                };
-                VehicleWindow {
-                    title: window_title(&address),
-                    name: address.name.clone(),
-                    viewport,
-                    panel: Arc::new(Mutex::new(VehiclePanel::start(
-                        ctx.clone(),
-                        viewport,
-                        address,
-                        make_vehicle,
-                    ))),
-                    hidden: Arc::default(),
-                }
+            .map(|(viewport, station)| VehicleWindow {
+                title: window_title(&station.address),
+                name: station.address.name.clone(),
+                viewport,
+                panel: Arc::new(Mutex::new(VehiclePanel::new(station))),
+                hidden: Arc::default(),
             })
             .collect();
-        Self { windows }
+        Self {
+            windows,
+            quit: QuitGuard::default(),
+        }
+    }
+}
+
+/// The window for the vehicle at this place in the fleet. Whoever starts its station needs to know,
+/// to repaint that window when the station has something new.
+pub fn viewport_for(index: usize, name: &str) -> ViewportId {
+    if index == 0 {
+        ViewportId::ROOT
+    } else {
+        ViewportId::from_hash_of(name)
     }
 }
 
@@ -394,6 +445,15 @@ impl eframe::App for GcsApp {
         let Some((main, others)) = self.windows.split_first() else {
             return;
         };
+
+        let armed: Vec<&str> = self
+            .windows
+            .iter()
+            .filter(|window| lock(&window.panel).latest.state.armed)
+            .map(|window| window.name.as_str())
+            .collect();
+        let close_requested = ui.input(|input| input.viewport().close_requested());
+        self.quit.show(ui, close_requested, &armed);
 
         // Closing a vehicle's window only hides it: its station carries on, and this brings it back.
         if others.iter().any(|w| w.hidden.load(Ordering::Relaxed)) {
@@ -436,6 +496,13 @@ impl eframe::App for GcsApp {
     }
 }
 
+/// A text box named by the label beside it, so that screen readers and tests can find it.
+fn labelled_box(ui: &mut egui::Ui, name: &str, text: &mut String, width: f32) {
+    let label = ui.label(name);
+    ui.add(egui::TextEdit::singleline(text).desired_width(width))
+        .labelled_by(label.id);
+}
+
 /// A panic while drawing ends the program, so a poisoned lock is of no further interest.
 fn lock(panel: &Mutex<VehiclePanel>) -> MutexGuard<'_, VehiclePanel> {
     panel.lock().unwrap_or_else(PoisonError::into_inner)
@@ -443,18 +510,16 @@ fn lock(panel: &Mutex<VehiclePanel>) -> MutexGuard<'_, VehiclePanel> {
 
 pub fn window_title(address: &VehicleAddress) -> String {
     let VehicleAddress { name, host, port } = address;
-    format!("{name} - MAVLink ground station ({host}:{port})")
-}
-
-fn is_status_line(line: &str) -> bool {
-    line.contains(" | GPS ")
+    let address = host_and_port(host, *port);
+    format!("{name} - MAVLink ground station ({address})")
 }
 
 /// What the go-to form asks for. A blank height means "stay at this height".
-pub fn go_to_input(latitude: &str, longitude: &str, height: &str) -> Input {
+fn go_to_input(latitude: &str, longitude: &str, height: &str) -> Input {
     let height = Some(height).filter(|text| !text.trim().is_empty());
     match go_to_point(latitude, longitude, height) {
-        Some(movement) => Input::Request(Request::Fly(movement)),
+        Some(Ok(movement)) => Input::Request(Request::Fly(movement)),
+        Some(Err(refused)) => Input::Message(refused.to_string()),
         None => Input::Message(
             "go to needs a latitude and a longitude in degrees; height is optional".to_string(),
         ),
@@ -468,16 +533,16 @@ fn to_tenths(value: f32) -> f32 {
 }
 
 /// What a move button asks for, to the precision the form shows.
-pub fn move_movement(direction: Direction, speed_mps: f32, seconds: f32) -> Movement {
-    Movement::Move {
-        direction,
-        metres_per_second: to_tenths(speed_mps),
-        seconds: seconds.round(),
-    }
+fn move_movement(
+    direction: Direction,
+    speed_mps: f32,
+    seconds: f32,
+) -> Result<Movement, OutOfRange> {
+    Movement::velocity(direction, to_tenths(speed_mps), seconds.round())
 }
 
 /// Label and value for each row of the telemetry readout.
-pub fn readout(state: &VehicleState) -> Vec<(&'static str, String)> {
+fn readout(state: &VehicleState) -> Vec<(&'static str, String)> {
     let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
     let position = state.position;
     let gps = if state.has_3d_fix {
@@ -537,7 +602,7 @@ pub fn readout(state: &VehicleState) -> Vec<(&'static str, String)> {
 
 /// The sky part of an artificial horizon, as points relative to the centre of a circle of this
 /// radius (y increases downwards). Positive roll is right wing down; positive pitch is nose up.
-pub fn sky_outline(roll_deg: f32, pitch_deg: f32, radius: f32) -> Vec<Vec2> {
+fn sky_outline(roll_deg: f32, pitch_deg: f32, radius: f32) -> Vec<Vec2> {
     let roll = roll_deg.to_radians();
     // Where the sky is, seen from the vehicle: straight up the screen when level, and rotating
     // away from the lowered wing as the vehicle rolls.
@@ -592,15 +657,199 @@ fn attitude_indicator(ui: &mut egui::Ui, state: &VehicleState) {
 mod tests {
     use super::*;
     use crate::vehicle::Position;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    /// A vehicle's window with the test in place of its station.
+    struct Window {
+        harness: Harness<'static, VehiclePanel>,
+        asked: Receiver<Input>,
+        /// Kept so that the window's channels stay open.
+        _station: (Sender<Snapshot>, Sender<String>),
+    }
+
+    fn window(reported: Snapshot) -> Window {
+        let (snapshot_sender, snapshots) = mpsc::channel();
+        let (line_sender, lines) = mpsc::channel();
+        let (to_station, asked) = mpsc::channel();
+        let mut panel = VehiclePanel::new(StationHandle {
+            address: VehicleAddress {
+                name: "alpha".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 5760,
+            },
+            commands: to_station,
+            snapshots,
+            lines,
+        });
+        panel.latest = reported;
+        let harness = Harness::builder()
+            .with_size(Vec2::from(WINDOW_SIZE))
+            .build_ui_state(|ui, panel: &mut VehiclePanel| panel.show(ui), panel);
+        Window {
+            harness,
+            asked,
+            _station: (snapshot_sender, line_sender),
+        }
+    }
+
+    impl Window {
+        /// Clicks each button in turn and returns what the station was asked.
+        fn click(&mut self, labels: &[&str]) -> Vec<Input> {
+            for label in labels {
+                self.harness.get_by_label(label).click();
+                self.harness.run_steps(2);
+            }
+            self.asked.try_iter().collect()
+        }
+    }
+
+    fn reported(link_ok: bool) -> Snapshot {
+        Snapshot {
+            link_ok,
+            at: Some(Instant::now()),
+            ..Default::default()
+        }
+    }
+
+    fn command(command: Command) -> Input {
+        Input::Request(Request::Command(command))
+    }
+
+    #[test]
+    fn with_a_link_the_buttons_ask_for_what_they_say() {
+        let asked = window(reported(true)).click(&["Arm", "Take off", "Land", "Stop", "Show"]);
+
+        assert_eq!(
+            asked,
+            [
+                command(Command::arm()),
+                command(Command::takeoff(10.0).expect("in range")),
+                command(Command::land()),
+                Input::Request(Request::Fly(Movement::Stop)),
+                Input::Request(Request::Mission(MissionRequest::Show)),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_link_only_the_safety_buttons_work() {
+        for report in [reported(false), Snapshot::default()] {
+            let mut window = window(report);
+            let asked = window.click(&["Arm", "Take off", "Show", "Land", "RTL", "Brake", "Stop"]);
+
+            assert_eq!(
+                asked,
+                [
+                    command(Command::land()),
+                    command(Command::set_mode(FlightMode::Rtl)),
+                    command(Command::set_mode(FlightMode::Brake)),
+                    Input::Request(Request::Fly(Movement::Stop)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn go_sends_what_is_typed_in_its_boxes() {
+        let mut window = window(reported(true));
+        for (name, text) in [("lat", "-37.8"), ("lon", "144.9")] {
+            window.harness.get_by_label(name).focus();
+            window.harness.run_steps(2);
+            window.harness.get_by_label(name).type_text(text);
+            window.harness.run_steps(2);
+        }
+
+        let asked = window.click(&["Go"]);
+
+        assert_eq!(asked, [go_to_input("-37.8", "144.9", "")]);
+    }
+
+    #[test]
+    fn a_station_that_has_stopped_is_reported() {
+        let mut window = window(reported(true));
+        let (_, closed) = mpsc::channel();
+        drop(std::mem::replace(&mut window.asked, closed));
+
+        window.click(&["Land"]);
+
+        let last = window.harness.state().log.back().expect("said so");
+        assert!(
+            last.ends_with("Z the station has stopped: NOT SENT"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn flying_a_mission_takes_a_second_press() {
+        let mut window = window(reported(true));
+        assert!(window.click(&["Fly"]).is_empty());
+        assert!(window.click(&["Cancel"]).is_empty());
+        let asked = window.click(&["Fly", "Arm and fly"]);
+        assert_eq!(
+            asked,
+            [Input::Request(Request::Mission(MissionRequest::Fly))]
+        );
+    }
+
+    #[test]
+    fn an_armed_vehicle_is_asked_to_start_the_mission_not_to_arm() {
+        let mut report = reported(true);
+        report.state.armed = true;
+        let mut window = window(report);
+        window.click(&["Fly"]);
+        assert!(window.harness.query_by_label("Arm and fly").is_none());
+
+        let asked = window.click(&["Start mission"]);
+
+        assert_eq!(
+            asked,
+            [Input::Request(Request::Mission(MissionRequest::Fly))]
+        );
+    }
+
+    #[test]
+    fn every_command_fits_in_the_window_as_it_opens() {
+        let mut window = window(reported(true));
+        let log = &mut window.harness.state_mut().log;
+        log.extend((0..LOG_LINES).map(|line| line.to_string())); // at its tallest
+        window.harness.run_steps(2);
+        window.click(&["Fly"]);
+        for label in ["Stop", "Fly", "Arm and fly", "Cancel"] {
+            let bottom = window.harness.get_by_label(label).rect().bottom();
+            assert!(bottom < WINDOW_SIZE[1] - 180.0, "{label} ends at {bottom}");
+        }
+    }
+
+    #[test]
+    fn closing_with_a_vehicle_armed_asks_first() {
+        let harness = || {
+            let asking = QuitGuard {
+                asking: true,
+                confirmed: false,
+            };
+            Harness::builder().build_ui_state(
+                |ui, quit: &mut QuitGuard| quit.show(ui, false, &["alpha"]),
+                asking,
+            )
+        };
+        let mut staying = harness();
+        staying.get_by_label("Stay").click();
+        staying.run_steps(2);
+        assert!(!staying.state().asking && !staying.state().confirmed);
+
+        let mut quitting = harness();
+        quitting.get_by_label("Quit anyway").click();
+        quitting.run_steps(2);
+        assert!(quitting.state().confirmed);
+    }
 
     #[test]
     fn the_go_to_form_takes_a_point_with_or_without_a_height() {
         let go = |height_m| {
-            Input::Request(Request::Fly(Movement::GoTo {
-                latitude_deg: -37.8,
-                longitude_deg: 144.9,
-                height_m,
-            }))
+            let movement = Movement::go_to(-37.8, 144.9, height_m).expect("in range");
+            Input::Request(Request::Fly(movement))
         };
         assert_eq!(go_to_input(" -37.8 ", "144.9", ""), go(None));
         assert_eq!(go_to_input("-37.8", "144.9", " 20 "), go(Some(20.0)));
@@ -628,7 +877,7 @@ mod tests {
     #[test]
     fn a_move_is_rounded_to_what_the_form_shows() {
         let movement = move_movement(Direction::East, 2.04, 4.6);
-        assert_eq!(movement.to_string(), "move east 2 5");
+        assert_eq!(movement.expect("in range").to_string(), "move east 2 5");
     }
 
     #[test]
@@ -684,13 +933,5 @@ mod tests {
                 assert!(point.length() <= 100.01, "{pitch}: {point:?}");
             }
         }
-    }
-
-    #[test]
-    fn the_status_line_is_kept_out_of_the_log() {
-        assert!(is_status_line(
-            "GUIDED ARMED | 1, 2 alt 3 | GPS 3D (10 sats)"
-        ));
-        assert!(!is_status_line("sending arm"));
     }
 }

@@ -10,6 +10,15 @@ pub struct VehicleAddress {
     pub port: u16,
 }
 
+/// `host:port`, with brackets round an IPv6 address so that the port can be told from it.
+pub fn host_and_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// One `name=host:port` argument per vehicle. With no arguments there is one, on the simulator's
 /// published port.
 pub fn parse_fleet(args: impl IntoIterator<Item = String>) -> Result<Vec<VehicleAddress>, String> {
@@ -25,9 +34,10 @@ pub fn parse_fleet(args: impl IntoIterator<Item = String>) -> Result<Vec<Vehicle
                 return Err(format!("two vehicles are named \"{}\"", vehicle.name));
             }
             if other.host == vehicle.host && other.port == vehicle.port {
+                let address = host_and_port(&vehicle.host, vehicle.port);
                 return Err(format!(
-                    "\"{}\" and \"{}\" have the same address ({}:{})",
-                    other.name, vehicle.name, vehicle.host, vehicle.port
+                    "\"{}\" and \"{}\" have the same address ({address})",
+                    other.name, vehicle.name
                 ));
             }
         }
@@ -46,6 +56,10 @@ pub fn parse_fleet(args: impl IntoIterator<Item = String>) -> Result<Vec<Vehicle
 fn parse_vehicle(arg: &str) -> Option<VehicleAddress> {
     let (name, address) = arg.split_once('=')?;
     let (host, port) = address.rsplit_once(':')?;
+    // An IPv6 address is written in brackets to keep its colons apart from the port's; they are
+    // not part of the address.
+    let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let host = bracketed.unwrap_or(host);
     let name = name.trim();
     if name.is_empty() || host.is_empty() {
         return None;
@@ -94,6 +108,14 @@ mod tests {
         for arg in ["alpha", "alpha=host", "=host:1", "alpha=:1", "alpha=host:x"] {
             assert!(parse(&[arg]).is_err(), "{arg}");
         }
+    }
+
+    #[test]
+    fn an_ipv6_address_is_written_in_brackets_and_used_without_them() {
+        let fleet = parse(&["a=[::1]:5760"]).expect("understood");
+        assert_eq!(fleet[0], address("a", "::1", 5760));
+        assert_eq!(host_and_port(&fleet[0].host, fleet[0].port), "[::1]:5760");
+        assert!(std::net::ToSocketAddrs::to_socket_addrs(&("::1", 5760)).is_ok());
     }
 
     #[test]

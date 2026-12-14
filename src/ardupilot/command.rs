@@ -3,15 +3,16 @@
 //!
 //! Rules:
 //! - one command is in flight; later ones queue in order
+//! - except an urgent one (land, disarm, RTL, brake): it drops everything else and is sent at once
 //! - no ACK within `ACK_TIMEOUT`: resend with `confirmation` incremented, up to `MAX_ATTEMPTS`
 //!   transmissions, then `TimedOut`
-//! - `MAV_RESULT_IN_PROGRESS`: don't resend; wait `IN_PROGRESS_TIMEOUT` for the final result
+//! - `MAV_RESULT_IN_PROGRESS`: wait `IN_PROGRESS_TIMEOUT` for the final result before resending
 //! - an ACK counts only if both the command id and the sender's system id match
+//! - an ACK has no serial number, so for `LATE_ACK_WINDOW` after a command ends with sends still
+//!   unanswered, that many ACKs with its id are taken to be its late ones and ignored. If they never
+//!   come, the next such command is merely sent once more; it is never credited with another's answer
 //! - fail-safe: if a step of a sequence ends any way but `Accepted`, the rest of that sequence is
 //!   `Cancelled` and never sent. Commands submitted separately still run.
-//!
-//! Suggested order: the builders and `Display`, then `submit` and `handle`, then `tick`, then
-//! sequences and `cancel_all`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ use mavlink::dialects::ardupilotmega::{
 pub const ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MAX_ATTEMPTS: u8 = 3;
 pub const IN_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LATE_ACK_WINDOW: Duration = Duration::from_secs(3);
 
 /// Who a command is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,9 +93,11 @@ fn encode(command: &Command) -> (MavCmd, [f32; 7]) {
 
 #[derive(Debug, Default)]
 struct CommandClientImpl {
-    // flight at the front, is one way. Each needs to know which sequence it belongs to.
-    queue_: VecDeque<PendingCommand>,
-    next_sequence_: u64,
+    /// The command in flight is at the front; the rest wait their turn.
+    queue: VecDeque<PendingCommand>,
+    next_sequence: u64,
+    /// The ACKs that may still arrive for commands that have ended, and until when.
+    late: Vec<(MavCmd, Instant)>,
 }
 
 #[derive(Debug)]
@@ -107,7 +111,8 @@ struct PendingCommand {
 
 /// Sends commands one at a time and tracks each until it ends.
 pub trait CommandClient {
-    /// Queues one command, and sends it now if nothing is in flight.
+    /// Queues one command, and sends it now if nothing is in flight. An urgent command drops the
+    /// others and is always sent now.
     fn submit(&mut self, target: Target, command: Command, now: Instant) -> Output;
 
     /// Queues steps that depend on each other. An empty list does nothing.
@@ -120,8 +125,11 @@ pub trait CommandClient {
     /// Call regularly: resends or times out the command in flight.
     fn tick(&mut self, now: Instant) -> Output;
 
-    /// Ends everything, in flight and queued, as `Cancelled`.
+    /// Ends everything: the command in flight as `Abandoned`, those queued as `Cancelled`.
     fn cancel_all(&mut self) -> Output;
+
+    /// True while a command is in flight or waiting.
+    fn busy(&self) -> bool;
 
     /// Commands in flight or queued.
     #[cfg(test)]
@@ -134,18 +142,27 @@ pub fn make_command_client() -> Box<dyn CommandClient> {
 
 impl CommandClient for CommandClientImpl {
     fn submit(&mut self, target: Target, command: Command, now: Instant) -> Output {
-        self.submit_sequence(target, vec![command], now)
+        if !command.is_urgent() {
+            return self.submit_sequence(target, vec![command], now);
+        }
+        if let Some(front) = self.queue.front() {
+            let unanswered = front.attempts;
+            self.expect_late(front.command, unanswered, now);
+        }
+        let mut output = self.drop_all();
+        output.send = self.submit_sequence(target, vec![command], now).send;
+        output
     }
 
     fn submit_sequence(&mut self, target: Target, steps: Vec<Command>, now: Instant) -> Output {
         if steps.is_empty() {
             return Output::default();
         }
-        let was_idle = self.queue_.is_empty();
-        let sequence = self.next_sequence_;
-        self.next_sequence_ += 1;
+        let was_idle = self.queue.is_empty();
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
         for step in steps {
-            self.queue_.push_back(PendingCommand {
+            self.queue.push_back(PendingCommand {
                 target,
                 command: step,
                 sequence,
@@ -164,7 +181,15 @@ impl CommandClient for CommandClientImpl {
             return Output::default();
         };
 
-        let Some(front) = self.queue_.front() else {
+        self.late.retain(|(_, until)| now <= *until);
+        if let Some(late) = self.late.iter().position(|(id, _)| *id == ack.command) {
+            if ack.result != MavResult::MAV_RESULT_IN_PROGRESS {
+                self.late.remove(late);
+            }
+            return Output::default();
+        }
+
+        let Some(front) = self.queue.front() else {
             return Output::default();
         };
 
@@ -175,7 +200,7 @@ impl CommandClient for CommandClientImpl {
         }
 
         if ack.result == MavResult::MAV_RESULT_IN_PROGRESS {
-            self.queue_[0].deadline = now + IN_PROGRESS_TIMEOUT;
+            self.queue[0].deadline = now + IN_PROGRESS_TIMEOUT;
             return Output::default();
         }
 
@@ -188,11 +213,13 @@ impl CommandClient for CommandClientImpl {
             MavResult::MAV_RESULT_CANCELLED => Outcome::Cancelled,
             _ => Outcome::Failed,
         };
+        // This answers one of the sends; the others may be answered yet.
+        self.expect_late(front.command, front.attempts - 1, now);
         self.finish(outcome, now)
     }
 
     fn tick(&mut self, now: Instant) -> Output {
-        let Some(front) = self.queue_.front() else {
+        let Some(front) = self.queue.front() else {
             return Output::default();
         };
 
@@ -202,31 +229,53 @@ impl CommandClient for CommandClientImpl {
         if front.attempts < MAX_ATTEMPTS {
             return self.transmit(now);
         }
+        self.expect_late(front.command, front.attempts, now);
         self.finish(Outcome::TimedOut, now)
     }
 
     fn cancel_all(&mut self) -> Output {
+        self.late.clear(); // nothing from this connection can arrive on another
+        self.drop_all()
+    }
+
+    fn busy(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    #[cfg(test)]
+    fn pending(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+impl CommandClientImpl {
+    fn expect_late(&mut self, command: Command, unanswered: u8, now: Instant) {
+        let late = (encode(&command).0, now + LATE_ACK_WINDOW);
+        self.late
+            .extend(std::iter::repeat_n(late, usize::from(unanswered)));
+    }
+
+    /// Ends everything, in flight and queued.
+    fn drop_all(&mut self) -> Output {
         let mut output = Output::default();
-        while let Some(step) = self.queue_.pop_front() {
+        while let Some(step) = self.queue.pop_front() {
+            let outcome = if step.attempts == 0 {
+                Outcome::Cancelled
+            } else {
+                Outcome::Abandoned
+            };
             output.done.push(Report {
                 command: step.command,
-                outcome: Outcome::Cancelled,
+                outcome,
                 attempts: step.attempts,
             });
         }
         output
     }
 
-    #[cfg(test)]
-    fn pending(&self) -> usize {
-        self.queue_.len()
-    }
-}
-
-impl CommandClientImpl {
     /// Sends the command at the front of the queue, if there is one.
     fn transmit(&mut self, now: Instant) -> Output {
-        let Some(pending) = self.queue_.front_mut() else {
+        let Some(pending) = self.queue.front_mut() else {
             return Output::default();
         };
         let (command, [param1, param2, param3, param4, param5, param6, param7]) =
@@ -254,7 +303,7 @@ impl CommandClientImpl {
 
     /// Ends the command at the front of the queue and sends the next one.
     fn finish(&mut self, outcome: Outcome, now: Instant) -> Output {
-        let Some(finished) = self.queue_.pop_front() else {
+        let Some(finished) = self.queue.pop_front() else {
             return Output::default();
         };
 
@@ -266,11 +315,11 @@ impl CommandClientImpl {
 
         if outcome != Outcome::Accepted {
             while self
-                .queue_
+                .queue
                 .front()
                 .is_some_and(|next| next.sequence == finished.sequence)
             {
-                if let Some(step) = self.queue_.pop_front() {
+                if let Some(step) = self.queue.pop_front() {
                     done.push(Report {
                         command: step.command,
                         outcome: Outcome::Cancelled,
@@ -606,8 +655,83 @@ mod tests {
         test.record(output);
 
         assert_eq!(test.sent.len(), 1);
-        assert_eq!(test.outcomes(), [Outcome::Cancelled; 3]);
+        assert_eq!(
+            test.outcomes(),
+            [Outcome::Abandoned, Outcome::Cancelled, Outcome::Cancelled]
+        );
         assert_eq!(test.client.pending(), 0);
+    }
+
+    #[test]
+    fn an_urgent_command_drops_the_others_and_is_sent_at_once() {
+        for urgent in [
+            Command::land(),
+            Command::disarm(),
+            Command::set_mode(FlightMode::Rtl),
+            Command::set_mode(FlightMode::Brake),
+        ] {
+            let mut test = Harness::new();
+            test.submit_sequence(vec![guided(), Command::arm(), Command::mission_start()]);
+            test.submit(urgent);
+
+            assert_eq!(test.sent.len(), 2, "{}", urgent.label());
+            assert_eq!(test.sent[1].command, encode(&urgent).0);
+            assert_eq!(
+                test.outcomes(),
+                [Outcome::Abandoned, Outcome::Cancelled, Outcome::Cancelled]
+            );
+            assert_eq!(test.client.pending(), 1);
+        }
+    }
+
+    #[test]
+    fn a_second_answer_to_one_command_is_not_given_to_the_next() {
+        let mut test = Harness::new();
+        test.submit(guided());
+        test.advance(1500); // GUIDED is sent again
+        test.submit(Command::set_mode(FlightMode::Auto));
+        test.ack(SET_MODE, ACCEPTED); // to the first send
+        test.ack(SET_MODE, ACCEPTED); // to the second
+        assert_eq!(test.outcomes(), [Outcome::Accepted]);
+
+        test.ack(SET_MODE, MavResult::MAV_RESULT_DENIED); // AUTO's own
+        assert_eq!(test.outcomes(), [Outcome::Accepted, Outcome::Denied]);
+    }
+
+    #[test]
+    fn if_the_late_answer_never_comes_the_next_command_is_sent_again() {
+        let mut test = Harness::new();
+        test.submit(guided());
+        test.advance(1500);
+        test.submit(Command::set_mode(FlightMode::Auto));
+        test.ack(SET_MODE, ACCEPTED); // the only one: the first send was lost
+        test.ack(SET_MODE, ACCEPTED); // AUTO's own, taken for a late one
+        assert_eq!(test.client.pending(), 1);
+
+        test.advance(1500);
+        test.ack(SET_MODE, ACCEPTED);
+        assert_eq!(test.outcomes(), [Outcome::Accepted; 2]);
+    }
+
+    #[test]
+    fn the_answer_to_a_dropped_command_is_not_given_to_the_one_that_replaced_it() {
+        let mut test = Harness::new();
+        test.submit(Command::set_mode(FlightMode::Auto));
+        test.submit(Command::set_mode(FlightMode::Brake));
+        test.ack(SET_MODE, ACCEPTED); // AUTO's
+        assert_eq!(test.outcomes(), [Outcome::Abandoned]);
+        assert_eq!(test.client.pending(), 1);
+    }
+
+    #[test]
+    fn a_late_answer_is_not_waited_for_for_ever() {
+        let mut test = Harness::new();
+        test.submit(Command::set_mode(FlightMode::Auto));
+        test.submit(Command::set_mode(FlightMode::Brake));
+        test.advance(1500); // BRAKE is sent again
+        test.advance(1501); // and AUTO's answer is no longer expected
+        test.ack(SET_MODE, ACCEPTED);
+        assert_eq!(test.outcomes(), [Outcome::Abandoned, Outcome::Accepted]);
     }
 
     #[test]

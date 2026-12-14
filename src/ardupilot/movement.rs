@@ -11,7 +11,9 @@ use mavlink::dialects::ardupilotmega::{
 };
 
 use crate::ardupilot::command::Target;
-use crate::vehicle::{Direction, FlightMode, MOVE_SECONDS, MOVE_SPEED_MPS, Movement, VehicleState};
+use crate::vehicle::{
+    Destination, Direction, FlightMode, Movement, Position, Refusal, VehicleState, Velocity,
+};
 
 const RESEND_PERIOD: Duration = Duration::from_millis(500);
 pub const MAX_GOTO_M: f64 = 500.0;
@@ -23,23 +25,24 @@ const VELOCITY_ONLY: u16 = 0x0DC7;
 const POSITION_ONLY: u16 = 0x0DF8;
 
 pub trait MovementClient {
-    /// The messages that start a movement, replacing any under way, or why it is refused.
+    /// The messages that start a movement, replacing any under way, or why it is refused. A stop is
+    /// never refused: it is a velocity of zero, which only a vehicle in GUIDED acts on.
     fn start(
         &mut self,
         movement: Movement,
         target: Target,
         state: &VehicleState,
         now: Instant,
-    ) -> Result<Vec<MavMessage>, String>;
+    ) -> Result<Vec<MavMessage>, Refusal>;
 
     /// Call regularly: resends a velocity, and ends it when its time is up. Gives it up if the
     /// vehicle has left GUIDED or the link is lost.
     fn tick(&mut self, state: &VehicleState, link_ok: bool, now: Instant) -> Vec<MavMessage>;
 
-    /// Stops resending, so the vehicle halts by itself.
-    fn cancel(&mut self);
+    /// Stops resending, so the vehicle halts by itself. True if there was a movement to stop.
+    fn cancel(&mut self) -> bool;
 
-    #[cfg(test)]
+    /// True while a velocity is being resent.
     fn moving(&self) -> bool;
 }
 
@@ -47,7 +50,8 @@ pub fn make_movement_client() -> Box<dyn MovementClient> {
     Box::new(MovementClientImpl::default())
 }
 
-struct Velocity {
+/// A velocity under way.
+struct Resend {
     target: Target,
     north_east_down: [f32; 3],
     until: Instant,
@@ -56,7 +60,7 @@ struct Velocity {
 
 #[derive(Default)]
 struct MovementClientImpl {
-    velocity: Option<Velocity>,
+    velocity: Option<Resend>,
 }
 
 impl MovementClient for MovementClientImpl {
@@ -66,62 +70,40 @@ impl MovementClient for MovementClientImpl {
         target: Target,
         state: &VehicleState,
         now: Instant,
-    ) -> Result<Vec<MavMessage>, String> {
-        if state.mode != FlightMode::Guided || !state.armed {
-            return Err("movement needs GUIDED mode, armed and airborne".to_string());
-        }
-        let Some(position) = state.position else {
-            return Err("no position from the vehicle yet".to_string());
-        };
-        let height = position.relative_altitude_m;
-        // Stopping is always allowed; going somewhere needs to be off the ground.
-        if movement != Movement::Stop && height < 1.0 {
-            return Err("take off first".to_string());
-        }
+    ) -> Result<Vec<MavMessage>, Refusal> {
         let message = match movement {
             Movement::Stop => {
                 self.velocity = None;
                 velocity_message(target, [0.0; 3])
             }
-            Movement::GoTo {
+            Movement::GoTo(Destination {
                 latitude_deg,
                 longitude_deg,
                 height_m,
-            } => {
+            }) => {
+                let position = flying_position(state)?;
+                let height = position.relative_altitude_m;
                 let height_m = height_m.unwrap_or(height);
                 let away = distance_m(
                     (position.latitude_deg, position.longitude_deg),
                     (latitude_deg, longitude_deg),
                 );
-                // A position that isn't a number gives a distance that isn't one either.
-                if away.is_nan() || away > MAX_GOTO_M {
-                    return Err(format!(
-                        "that is {away:.0} m away; the limit is {MAX_GOTO_M} m"
-                    ));
+                if away > MAX_GOTO_M {
+                    return Err(Refusal::TooFar {
+                        away_m: away,
+                        limit_m: MAX_GOTO_M,
+                    });
                 }
-                check_height(height_m)?;
+                check_height(height, height_m)?;
                 self.velocity = None;
                 position_message(target, latitude_deg, longitude_deg, height_m)
             }
-            Movement::Move {
+            Movement::Move(Velocity {
                 direction,
                 metres_per_second: speed,
                 seconds,
-            } => {
-                if !MOVE_SPEED_MPS.contains(&speed) {
-                    return Err(format!(
-                        "speed must be {}-{} m/s",
-                        MOVE_SPEED_MPS.start(),
-                        MOVE_SPEED_MPS.end()
-                    ));
-                }
-                if !MOVE_SECONDS.contains(&seconds) {
-                    return Err(format!(
-                        "time must be {}-{} s",
-                        MOVE_SECONDS.start(),
-                        MOVE_SECONDS.end()
-                    ));
-                }
+            }) => {
+                let height = flying_position(state)?.relative_altitude_m;
                 let north_east_down = match direction {
                     Direction::North => [speed, 0.0, 0.0],
                     Direction::South => [-speed, 0.0, 0.0],
@@ -131,9 +113,9 @@ impl MovementClient for MovementClientImpl {
                     Direction::Down => [0.0, 0.0, speed],
                 };
                 if matches!(direction, Direction::Up | Direction::Down) {
-                    check_height(height - north_east_down[2] * seconds)?;
+                    check_height(height, height - north_east_down[2] * seconds)?;
                 }
-                self.velocity = Some(Velocity {
+                self.velocity = Some(Resend {
                     target,
                     north_east_down,
                     until: now + Duration::from_secs_f32(seconds),
@@ -164,23 +146,42 @@ impl MovementClient for MovementClientImpl {
         vec![velocity_message(velocity.target, velocity.north_east_down)]
     }
 
-    fn cancel(&mut self) {
-        self.velocity = None;
+    fn cancel(&mut self) -> bool {
+        self.velocity.take().is_some()
     }
 
-    #[cfg(test)]
     fn moving(&self) -> bool {
         self.velocity.is_some()
     }
 }
 
-fn check_height(height_m: f32) -> Result<(), String> {
-    if (MIN_HEIGHT_M..=MAX_HEIGHT_M).contains(&height_m) {
+/// Where the vehicle is, if it can be told to go somewhere from there.
+fn flying_position(state: &VehicleState) -> Result<Position, Refusal> {
+    if state.mode != FlightMode::Guided || !state.armed {
+        return Err(Refusal::NotGuidedAndArmed);
+    }
+    let Some(position) = state.position else {
+        return Err(Refusal::NoPosition);
+    };
+    // Height is measured from home, so it only stands in when the vehicle doesn't say.
+    let height = position.relative_altitude_m;
+    if !state.airborne.unwrap_or(height >= 1.0) {
+        return Err(Refusal::NotAirborne);
+    }
+    Ok(position)
+}
+
+/// Refuses a height outside the limits, unless it is no further outside than the present one: from
+/// above the ceiling the vehicle must still be able to come down.
+fn check_height(from_m: f32, to_m: f32) -> Result<(), Refusal> {
+    if to_m >= MIN_HEIGHT_M.min(from_m) && to_m <= MAX_HEIGHT_M.max(from_m) {
         Ok(())
     } else {
-        Err(format!(
-            "height would be {height_m:.0} m; it must be {MIN_HEIGHT_M}-{MAX_HEIGHT_M} m"
-        ))
+        Err(Refusal::BadHeight {
+            to_m,
+            min_m: MIN_HEIGHT_M,
+            max_m: MAX_HEIGHT_M,
+        })
     }
 }
 
@@ -226,7 +227,6 @@ fn position_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vehicle::Position;
 
     const VEHICLE: Target = Target {
         system: 1,
@@ -247,11 +247,11 @@ mod tests {
     }
 
     fn north(seconds: f32) -> Movement {
-        Movement::Move {
-            direction: Direction::North,
-            metres_per_second: 3.0,
-            seconds,
-        }
+        Movement::velocity(Direction::North, 3.0, seconds).expect("in range")
+    }
+
+    fn go_to(latitude_deg: f64, height_m: Option<f32>) -> Movement {
+        Movement::go_to(latitude_deg, 144.97, height_m).expect("in range")
     }
 
     fn velocity_of(messages: &[MavMessage]) -> [f32; 3] {
@@ -267,11 +267,7 @@ mod tests {
     #[test]
     fn a_go_to_is_sent_once_keeping_the_height() {
         let mut client = make_movement_client();
-        let go = Movement::GoTo {
-            latitude_deg: -37.849,
-            longitude_deg: 144.971,
-            height_m: None,
-        };
+        let go = Movement::go_to(-37.849, 144.971, None).expect("in range");
         let messages = client
             .start(go, VEHICLE, &flying(12.0), Instant::now())
             .expect("allowed");
@@ -293,15 +289,11 @@ mod tests {
             (-37.85, Some(500.0), "height"),
             (-37.85, Some(0.0), "height"),
         ] {
-            let go = Movement::GoTo {
-                latitude_deg,
-                longitude_deg: 144.97,
-                height_m,
-            };
+            let go = go_to(latitude_deg, height_m);
             let refusal = client
                 .start(go, VEHICLE, &flying(10.0), Instant::now())
                 .expect_err("refused");
-            assert!(refusal.contains(reason), "{refusal}");
+            assert!(refusal.to_string().contains(reason), "{refusal}");
         }
     }
 
@@ -350,64 +342,55 @@ mod tests {
             (Direction::Up, [0.0, 0.0, -1.0]),
             (Direction::Down, [0.0, 0.0, 1.0]),
         ] {
-            let movement = Movement::Move {
-                direction,
-                metres_per_second: 1.0,
-                seconds: 2.0,
-            };
+            let movement = Movement::velocity(direction, 1.0, 2.0).expect("in range");
             let sent = client.start(movement, VEHICLE, &flying(10.0), Instant::now());
             assert_eq!(velocity_of(&sent.expect("allowed")), expected);
         }
     }
 
     #[test]
-    fn a_move_out_of_range_is_refused_and_starts_nothing() {
-        for (metres_per_second, seconds) in [
-            (0.4, 5.0),
-            (10.1, 5.0),
-            (-3.0, 5.0),
-            (f32::NAN, 5.0),
-            (3.0, 0.5),
-            (3.0, 31.0),
-            (3.0, -1.0),
-            (3.0, f32::NAN),
-            (3.0, f32::INFINITY),
-        ] {
-            let movement = Movement::Move {
-                direction: Direction::North,
-                metres_per_second,
-                seconds,
-            };
-            let mut client = make_movement_client();
-            let result = client.start(movement, VEHICLE, &flying(10.0), Instant::now());
-            assert!(result.is_err(), "{metres_per_second} m/s for {seconds} s");
-            assert!(!client.moving());
-        }
-    }
-
-    #[test]
-    fn a_go_to_a_position_that_is_not_a_number_is_refused() {
-        for (latitude_deg, longitude_deg) in [(f64::NAN, 144.97), (-37.85, f64::NAN)] {
-            let movement = Movement::GoTo {
-                latitude_deg,
-                longitude_deg,
-                height_m: None,
-            };
-            let result =
-                make_movement_client().start(movement, VEHICLE, &flying(10.0), Instant::now());
-            assert!(result.is_err(), "{latitude_deg}, {longitude_deg}");
-        }
-    }
-
-    #[test]
     fn going_down_into_the_ground_is_refused() {
-        let down = Movement::Move {
-            direction: Direction::Down,
-            metres_per_second: 3.0,
-            seconds: 5.0,
-        };
+        let down = Movement::velocity(Direction::Down, 3.0, 5.0).expect("in range");
         let result = make_movement_client().start(down, VEHICLE, &flying(10.0), Instant::now());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_height_already_outside_the_limits_may_be_corrected_but_not_worsened() {
+        let vertical = |direction| Movement::velocity(direction, 1.0, 5.0).expect("in range");
+        let allowed = |movement, height| {
+            let mut state = flying(height);
+            state.airborne = Some(true);
+            make_movement_client()
+                .start(movement, VEHICLE, &state, Instant::now())
+                .is_ok()
+        };
+        assert!(allowed(vertical(Direction::Down), 150.0));
+        assert!(!allowed(vertical(Direction::Up), 150.0));
+        assert!(
+            allowed(vertical(Direction::Up), -6.0),
+            "still below, but higher"
+        );
+        assert!(!allowed(vertical(Direction::Down), 1.5));
+
+        let level = go_to(-37.85, None);
+        assert!(allowed(level, 150.0));
+        assert!(allowed(level, 1.6));
+    }
+
+    #[test]
+    fn the_vehicle_says_whether_it_is_airborne() {
+        let north = north(5.0);
+        let start = |state: &VehicleState| {
+            make_movement_client().start(north, VEHICLE, state, Instant::now())
+        };
+        let mut below_home = flying(-3.0);
+        below_home.airborne = Some(true);
+        assert!(start(&below_home).is_ok());
+
+        let mut on_a_roof = flying(20.0);
+        on_a_roof.airborne = Some(false);
+        assert_eq!(start(&on_a_roof).err(), Some(Refusal::NotAirborne));
     }
 
     #[test]
@@ -428,7 +411,8 @@ mod tests {
         client
             .start(north(5.0), VEHICLE, &state, now)
             .expect("allowed");
-        client.cancel();
+        assert!(client.cancel());
         assert!(!client.moving());
+        assert!(!client.cancel(), "nothing left to stop");
     }
 }

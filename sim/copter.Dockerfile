@@ -6,7 +6,8 @@
 #   5763 = SERIAL2 (third link)
 FROM ubuntu:22.04
 
-ARG ARDUPILOT_BRANCH=Copter-4.5
+# A release tag, not the Copter-4.5 branch, which moves.
+ARG ARDUPILOT_BRANCH=Copter-4.5.7
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -15,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # empy 3.x is required by ArduPilot's MAVLink header generator (empy 4 breaks it)
-RUN pip3 install --no-cache-dir "empy==3.3.4" pexpect future pymavlink
+RUN pip3 install --no-cache-dir empy==3.3.4 pexpect==4.9.0 future==1.0.0 pymavlink==2.4.50
 
 WORKDIR /ardupilot
 RUN git clone --depth 1 --branch ${ARDUPILOT_BRANCH} --recurse-submodules --shallow-submodules \

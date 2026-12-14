@@ -18,6 +18,7 @@ use mavlink::dialects::ardupilotmega::{
 };
 
 use crate::ardupilot::command::Target;
+use crate::vehicle::MissionEvent;
 
 pub const TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MAX_RETRIES: u8 = 4;
@@ -114,23 +115,30 @@ pub fn compare(sent: &[MissionItem], read_back: &[MissionItem]) -> Option<String
             sent.len()
         ));
     }
-    let differs = |a: &MissionItem, b: &MissionItem| {
-        if a.command != b.command {
-            return true;
-        }
-        // Return-to-launch has no position, so the vehicle may store anything there.
-        a.command != MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH
-            && (normalise(a.frame) != normalise(b.frame)
-                || a.latitude_e7 != b.latitude_e7
-                || a.longitude_e7 != b.longitude_e7
-                || (a.altitude_m - b.altitude_m).abs() >= 0.01)
-    };
+    // Not-a-number is a value some parameters take, so it has to match itself and nothing else.
+    let close = |a: f32, b: f32| (a - b).abs() < 0.01 || (a.is_nan() && b.is_nan());
     sent.iter()
         .zip(read_back)
         .enumerate()
         .skip(1)
-        .find(|(_, (a, b))| differs(a, b))
-        .map(|(index, (a, b))| format!("item {index}: sent {a}, read back {b}"))
+        .find_map(|(index, (a, b))| {
+            // Return-to-launch has no position, so the vehicle may store anything there.
+            let elsewhere = a.command != MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH
+                && (normalise(a.frame) != normalise(b.frame)
+                    || a.latitude_e7 != b.latitude_e7
+                    || a.longitude_e7 != b.longitude_e7
+                    || !close(a.altitude_m, b.altitude_m));
+            if a.command != b.command || elsewhere {
+                return Some(format!("item {index}: sent {a}, read back {b}"));
+            }
+            let params_match = a.params.iter().zip(b.params).all(|(&a, b)| close(a, b));
+            (!params_match || a.autocontinue != b.autocontinue).then(|| {
+                format!(
+                    "item {index}: sent parameters {:?} autocontinue {}, read back {:?} {}",
+                    a.params, a.autocontinue, b.params, b.autocontinue
+                )
+            })
+        })
 }
 
 #[allow(deprecated)] // vehicles may still answer with the INT frames
@@ -178,26 +186,18 @@ pub enum Event {
     DownloadFailed(Failure),
 }
 
-impl fmt::Display for Event {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Event::Uploaded(count) => write!(formatter, "mission upload: {count} items accepted"),
-            Event::Verified(count) => {
-                write!(
-                    formatter,
-                    "mission verify: read back {count} items, all match"
-                )
-            }
-            Event::Mismatch(what) => write!(formatter, "mission verify: MISMATCH - {what}"),
+/// The same result, without anything that only means something to MAVLink.
+impl From<Event> for MissionEvent {
+    fn from(event: Event) -> Self {
+        match event {
+            Event::Uploaded(count) => MissionEvent::Uploaded(count),
+            Event::Verified(count) => MissionEvent::Verified(count),
+            Event::Mismatch(what) => MissionEvent::Mismatch(what),
             Event::Downloaded(items) => {
-                write!(formatter, "mission download: {} items", items.len())?;
-                for (index, item) in items.iter().enumerate() {
-                    write!(formatter, "\n  {index}: {item}")?;
-                }
-                Ok(())
+                MissionEvent::Downloaded(items.iter().map(ToString::to_string).collect())
             }
-            Event::UploadFailed(failure) => write!(formatter, "mission upload: {failure}"),
-            Event::DownloadFailed(failure) => write!(formatter, "mission download: {failure}"),
+            Event::UploadFailed(why) => MissionEvent::UploadFailed(why.to_string()),
+            Event::DownloadFailed(why) => MissionEvent::DownloadFailed(why.to_string()),
         }
     }
 }
@@ -234,11 +234,17 @@ struct Transfer {
 #[derive(Debug, Default)]
 struct MissionClientImpl {
     transfer: Option<Transfer>,
+    /// Set by an upload, and cleared once what the vehicle holds has been read and seen.
+    unverified: bool,
 }
 
 /// Uploads and downloads missions, one transfer at a time.
 pub trait MissionClient {
     fn busy(&self) -> bool;
+
+    /// True if the last upload failed, didn't match or was never checked, so what the vehicle
+    /// holds may not be what was meant. A later upload that matches, or a download, clears it.
+    fn unverified(&self) -> bool;
 
     /// Uploads, then reads back and compares. Does nothing if a transfer is in progress.
     fn upload(&mut self, target: Target, items: Vec<MissionItem>, now: Instant) -> Output;
@@ -251,7 +257,8 @@ pub trait MissionClient {
     /// Call regularly: resends, or gives up.
     fn tick(&mut self, now: Instant) -> Output;
 
-    /// Abandons any transfer, telling the vehicle so that it stops waiting for items.
+    /// Abandons any transfer, for when the connection has gone. There is no one left to tell, and
+    /// the vehicle gives up on an upload by itself.
     fn cancel(&mut self) -> Output;
 }
 
@@ -264,10 +271,15 @@ impl MissionClient for MissionClientImpl {
         self.transfer.is_some()
     }
 
+    fn unverified(&self) -> bool {
+        self.unverified
+    }
+
     fn upload(&mut self, target: Target, items: Vec<MissionItem>, now: Instant) -> Output {
         if self.busy() {
             return Output::default();
         }
+        self.unverified = true;
         let message = MavMessage::MISSION_COUNT(MISSION_COUNT_DATA {
             count: items.len() as u16,
             target_system: target.system,
@@ -284,6 +296,40 @@ impl MissionClient for MissionClientImpl {
     }
 
     fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) -> Output {
+        let output = self.advance(header, message, now);
+        let seen = |event: &Event| matches!(event, Event::Verified(_) | Event::Downloaded(_));
+        if output.events.iter().any(seen) {
+            self.unverified = false;
+        }
+        output
+    }
+
+    fn tick(&mut self, now: Instant) -> Output {
+        let Some(transfer) = &mut self.transfer else {
+            return Output::default();
+        };
+        if now < transfer.deadline {
+            return Output::default();
+        }
+        if transfer.retries < MAX_RETRIES {
+            transfer.retries += 1;
+            transfer.deadline = now + TIMEOUT;
+            return Output {
+                send: vec![transfer.last_sent.clone()],
+                events: Vec::new(),
+            };
+        }
+        self.end(Failure::TimedOut)
+    }
+
+    fn cancel(&mut self) -> Output {
+        self.end(Failure::Cancelled)
+    }
+}
+
+impl MissionClientImpl {
+    /// Takes a transfer as far as one message allows.
+    fn advance(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) -> Output {
         let Some(mut transfer) = self.transfer.take() else {
             return Output::default();
         };
@@ -370,43 +416,6 @@ impl MissionClient for MissionClientImpl {
         }
     }
 
-    fn tick(&mut self, now: Instant) -> Output {
-        let Some(transfer) = &mut self.transfer else {
-            return Output::default();
-        };
-        if now < transfer.deadline {
-            return Output::default();
-        }
-        if transfer.retries < MAX_RETRIES {
-            transfer.retries += 1;
-            transfer.deadline = now + TIMEOUT;
-            return Output {
-                send: vec![transfer.last_sent.clone()],
-                events: Vec::new(),
-            };
-        }
-        self.end(Failure::TimedOut)
-    }
-
-    fn cancel(&mut self) -> Output {
-        let telling = match &self.transfer {
-            Some(Transfer {
-                target,
-                state: State::Uploading(_),
-                ..
-            }) => Some(ack(
-                *target,
-                MavMissionResult::MAV_MISSION_OPERATION_CANCELLED,
-            )),
-            _ => None,
-        };
-        let mut output = self.end(Failure::Cancelled);
-        output.send.extend(telling);
-        output
-    }
-}
-
-impl MissionClientImpl {
     fn end(&mut self, failure: Failure) -> Output {
         match self.transfer.take() {
             Some(Transfer {
@@ -634,6 +643,45 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_parameter_or_autocontinue_is_a_mismatch() {
+        let sent = mission();
+        let mut stored = mission();
+        stored[2].params[1] = 5.0;
+        let difference = compare(&sent, &stored).expect("differs");
+        assert!(
+            difference.starts_with("item 2: sent parameters"),
+            "{difference}"
+        );
+
+        let mut stored = mission();
+        stored[3].autocontinue = 0;
+        assert!(compare(&sent, &stored).is_some());
+
+        let mut stored = mission();
+        stored[2].params[3] = f32::NAN;
+        assert!(compare(&sent, &stored).is_some());
+    }
+
+    #[test]
+    fn an_upload_is_unverified_until_the_vehicles_mission_has_been_seen() {
+        let (client, _) = upload_and_read_back(&mission());
+        assert!(!client.unverified());
+
+        let mut stored = mission();
+        stored[3].altitude_m = 99.0;
+        let (mut client, _) = upload_and_read_back(&stored);
+        assert!(client.unverified());
+
+        client.download(VEHICLE, Instant::now());
+        hear(&mut client, count(0)); // the operator has now seen what is there
+        assert!(!client.unverified());
+
+        client.upload(VEHICLE, mission(), Instant::now());
+        client.cancel();
+        assert!(client.unverified());
+    }
+
+    #[test]
     fn a_download_lists_the_vehicles_mission() {
         let mut client = MissionClientImpl::default();
         client.download(VEHICLE, Instant::now());
@@ -715,11 +763,11 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_an_upload_tells_the_vehicle() {
+    fn cancelling_ends_the_transfer_and_sends_nothing() {
         let mut client = MissionClientImpl::default();
         client.upload(VEHICLE, mission(), Instant::now());
         let output = client.cancel();
-        assert_eq!(output.send.len(), 1);
+        assert!(output.send.is_empty());
         assert_eq!(output.events, [Event::UploadFailed(Failure::Cancelled)]);
 
         client.download(VEHICLE, Instant::now());
@@ -749,7 +797,7 @@ mod tests {
     #[test]
     fn items_and_events_read_as_text() {
         let items = mission();
-        let listing = Event::Downloaded(items.clone()).to_string();
+        let listing = MissionEvent::from(Event::Downloaded(items.clone())).to_string();
         assert!(listing.starts_with("mission download: 7 items\n  0: WAYPOINT -37.850000"));
         assert!(listing.contains("1: TAKEOFF alt 15.0 m"));
         assert!(listing.ends_with("6: RETURN_TO_LAUNCH"));
@@ -771,7 +819,8 @@ mod tests {
                 "MAV_MISSION_DENIED",
             ),
         ] {
-            assert!(event.to_string().contains(text), "{event}");
+            let shown = MissionEvent::from(event).to_string();
+            assert!(shown.contains(text), "{shown}");
         }
     }
 }

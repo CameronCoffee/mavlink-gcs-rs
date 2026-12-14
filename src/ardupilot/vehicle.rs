@@ -13,7 +13,8 @@ use crate::ardupilot::movement::MovementClient;
 use crate::ardupilot::session::{LinkChange, Session};
 use crate::ardupilot::{command, mission};
 use crate::vehicle::{
-    ByteStream, Command, Event, FlightMode, MissionRequest, Movement, Vehicle, VehicleState,
+    ByteStream, Command, CommandKind, Event, FlightMode, MissionEvent, MissionRequest, Movement,
+    Refusal, RequestError, Square, Vehicle, VehicleState,
 };
 
 const AUTOPILOT_COMPONENT: u8 = 1;
@@ -43,10 +44,11 @@ impl VehicleImpl {
         }
     }
 
-    fn link(&mut self) -> io::Result<&mut Box<dyn Link>> {
-        self.link
-            .as_mut()
-            .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    fn link(&mut self) -> io::Result<&mut dyn Link> {
+        match &mut self.link {
+            Some(link) => Ok(link.as_mut()),
+            None => Err(io::ErrorKind::NotConnected.into()),
+        }
     }
 
     fn send(&mut self, messages: &[MavMessage]) -> io::Result<()> {
@@ -56,11 +58,11 @@ impl VehicleImpl {
         Ok(())
     }
 
-    /// Sends the command client's messages and reports the commands it has finished.
+    /// Reports the commands the command client has finished, then sends its messages. That order,
+    /// so that a failed send doesn't lose what has already happened.
     fn apply(&mut self, output: command::Output, events: &mut Vec<Event>) -> io::Result<()> {
-        self.send(&output.send)?;
-        report(output, events);
-        Ok(())
+        report(output.done, events);
+        self.send(&output.send)
     }
 
     fn apply_mission(
@@ -68,13 +70,47 @@ impl VehicleImpl {
         output: mission::Output,
         events: &mut Vec<Event>,
     ) -> io::Result<()> {
-        self.send(&output.send)?;
-        report_mission(output, events);
-        Ok(())
+        report_mission(output.events, events);
+        self.send(&output.send)
     }
 
-    fn target(&self) -> Option<Target> {
-        let system = self.session.telemetry().target()?;
+    /// Ends whatever the vehicle is doing. A velocity of zero does it in GUIDED; anywhere else, or
+    /// with commands still on their way that could start it moving, it takes the BRAKE mode.
+    fn stop(&mut self, target: Target, now: Instant, events: &mut Vec<Event>) -> io::Result<()> {
+        let state = self.session.telemetry().state();
+        let zero_velocity_is_enough = self.session.telemetry().link_ok(now)
+            && !self.commands.busy()
+            && (state.mode == FlightMode::Guided || !state.armed);
+        if zero_velocity_is_enough {
+            let messages = self
+                .movement
+                .start(Movement::Stop, target, state, now)
+                .unwrap_or_default();
+            return self.send(&messages);
+        }
+        self.movement.cancel();
+        events.push(Event::Braking);
+        let brake = Command::set_mode(FlightMode::Brake);
+        let output = self.commands.submit(target, brake, now);
+        self.apply(output, events)
+    }
+
+    fn cancel_movement(&mut self, events: &mut Vec<Event>) {
+        if self.movement.cancel() {
+            events.push(Event::MoveCancelled);
+        }
+    }
+
+    /// Who to address. Nothing is sent to a vehicle not heard on this connection, except what
+    /// makes it safer: that goes to the one last followed, as the vehicle may hear this station
+    /// when this station can't hear it. Any other system ignores a command that isn't for it.
+    fn target(&self, urgent: bool) -> Option<Target> {
+        let telemetry = self.session.telemetry();
+        let system = if urgent {
+            telemetry.last_target()?
+        } else {
+            telemetry.target()?
+        };
         Some(Target {
             system,
             component: AUTOPILOT_COMPONENT,
@@ -96,7 +132,8 @@ impl Vehicle for VehicleImpl {
         if let Some((header, message)) = self.link()?.receive()? {
             let now = clock();
             let reached_before = self.session.telemetry().state().mission_reached;
-            self.session.receive(&header, &message, now);
+            let ignored = self.session.receive(&header, &message, now);
+            events.extend(ignored.map(Event::Ignored));
             let reached = self.session.telemetry().state().mission_reached;
             if reached != reached_before
                 && let Some(item) = reached
@@ -125,9 +162,14 @@ impl Vehicle for VehicleImpl {
         let output = self.missions.tick(now);
         self.apply_mission(output, events)?;
         let link_ok = self.session.telemetry().link_ok(now);
+        let was_moving = self.movement.moving();
         let resend = self
             .movement
             .tick(self.session.telemetry().state(), link_ok, now);
+        // A movement that finishes sends a stop; one given up sends nothing.
+        if was_moving && !self.movement.moving() && resend.is_empty() {
+            events.push(Event::MoveCancelled);
+        }
         self.send(&resend)
     }
 
@@ -136,27 +178,32 @@ impl Vehicle for VehicleImpl {
         command: Command,
         now: Instant,
         events: &mut Vec<Event>,
-    ) -> io::Result<Result<(), String>> {
-        let Some(target) = self.target() else {
-            return Ok(Err("no vehicle yet".to_string()));
+    ) -> Result<(), RequestError> {
+        let Some(target) = self.target(command.is_urgent()) else {
+            return Err(Refusal::NoVehicle.into());
         };
+        if takes_over(command) {
+            self.cancel_movement(events);
+        }
         let output = self.commands.submit(target, command, now);
-        self.apply(output, events)?;
-        Ok(Ok(()))
+        Ok(self.apply(output, events)?)
     }
 
-    fn fly(&mut self, movement: Movement, now: Instant) -> io::Result<Result<(), String>> {
-        let Some(target) = self.target() else {
-            return Ok(Err("no vehicle yet".to_string()));
+    fn fly(
+        &mut self,
+        movement: Movement,
+        now: Instant,
+        events: &mut Vec<Event>,
+    ) -> Result<(), RequestError> {
+        let Some(target) = self.target(movement == Movement::Stop) else {
+            return Err(Refusal::NoVehicle.into());
         };
-        let state = self.session.telemetry().state();
-        match self.movement.start(movement, target, state, now) {
-            Ok(messages) => {
-                self.send(&messages)?;
-                Ok(Ok(()))
-            }
-            Err(refusal) => Ok(Err(refusal)),
+        if movement == Movement::Stop {
+            return Ok(self.stop(target, now, events)?);
         }
+        let state = self.session.telemetry().state();
+        let messages = self.movement.start(movement, target, state, now)?;
+        Ok(self.send(&messages)?)
     }
 
     fn mission(
@@ -164,20 +211,18 @@ impl Vehicle for VehicleImpl {
         request: MissionRequest,
         now: Instant,
         events: &mut Vec<Event>,
-    ) -> io::Result<Result<(), String>> {
-        let Some(target) = self.target() else {
-            return Ok(Err("no vehicle yet".to_string()));
+    ) -> Result<(), RequestError> {
+        let Some(target) = self.target(false) else {
+            return Err(Refusal::NoVehicle.into());
         };
         if self.missions.busy() {
-            return Ok(Err("a mission transfer is already in progress".to_string()));
+            return Err(Refusal::TransferInProgress.into());
         }
         let state = self.session.telemetry().state();
         match request {
-            MissionRequest::Square { side_m, altitude_m } => {
+            MissionRequest::Square(Square { side_m, altitude_m }) => {
                 let Some(position) = state.position.filter(|_| state.has_3d_fix) else {
-                    return Ok(Err(
-                        "no 3D GPS fix: can't place a mission around the vehicle".to_string(),
-                    ));
+                    return Err(Refusal::NoGpsFix.into());
                 };
                 let items = mission::square(
                     position.latitude_deg,
@@ -193,16 +238,16 @@ impl Vehicle for VehicleImpl {
                 self.apply_mission(output, events)?;
             }
             MissionRequest::Fly => {
+                if self.missions.unverified() {
+                    return Err(Refusal::UnverifiedMission.into());
+                }
                 let steps = fly_mission(state);
+                self.cancel_movement(events);
                 let output = self.commands.submit_sequence(target, steps, now);
                 self.apply(output, events)?;
             }
         }
-        Ok(Ok(()))
-    }
-
-    fn halt(&mut self) {
-        self.movement.cancel();
+        Ok(())
     }
 
     fn state(&self) -> &VehicleState {
@@ -215,10 +260,27 @@ impl Vehicle for VehicleImpl {
 
     fn disconnected(&mut self, events: &mut Vec<Event>) {
         self.link = None;
-        self.movement.cancel();
-        report(self.commands.cancel_all(), events);
-        report_mission(self.missions.cancel(), events);
+        if self.session.disconnected().is_some() {
+            events.push(Event::LinkLost);
+        }
+        self.cancel_movement(events);
+        report(self.commands.cancel_all().done, events);
+        report_mission(self.missions.cancel().events, events);
     }
+}
+
+/// True for a command after which the vehicle mustn't go on being told to move. A change of speed
+/// or heading, say, leaves a movement as it is.
+fn takes_over(command: Command) -> bool {
+    matches!(
+        command.kind(),
+        CommandKind::SetMode(_)
+            | CommandKind::Land
+            | CommandKind::Takeoff { .. }
+            | CommandKind::Disarm
+            | CommandKind::Pause
+            | CommandKind::MissionStart
+    )
 }
 
 /// The text of a status message from the followed autopilot, if it is a warning or worse. A long
@@ -237,21 +299,16 @@ fn warning(header: &MavHeader, message: &MavMessage, target: Option<u8>) -> Opti
     data.text.to_str().ok().map(str::to_string)
 }
 
-fn report(output: command::Output, events: &mut Vec<Event>) {
-    events.extend(
-        output
-            .done
-            .into_iter()
-            .map(|report| Event::CommandFinished {
-                command: report.command,
-                outcome: report.outcome,
-            }),
-    );
+fn report(done: Vec<command::Report>, events: &mut Vec<Event>) {
+    events.extend(done.into_iter().map(|report| Event::CommandFinished {
+        command: report.command,
+        outcome: report.outcome,
+    }));
 }
 
-fn report_mission(output: mission::Output, events: &mut Vec<Event>) {
-    let text = output.events.iter().map(|event| event.to_string());
-    events.extend(text.map(Event::Mission));
+fn report_mission(finished: Vec<mission::Event>, events: &mut Vec<Event>) {
+    let results = finished.into_iter().map(MissionEvent::from);
+    events.extend(results.map(Event::Mission));
 }
 
 /// The steps to fly the uploaded mission: GUIDED and arm if needed, then AUTO and start.
@@ -282,15 +339,16 @@ mod tests {
     use crate::ardupilot::telemetry::{LINK_TIMEOUT, make_telemetry};
     use crate::console::{HELP, parse_line};
     use crate::station::{Input, Parts, StateObserver, run};
+    use crate::vehicle::Outcome;
     use mavlink::dialects::ardupilotmega::{
-        COMMAND_ACK_DATA, HEARTBEAT_DATA, MavAutopilot, MavCmd, MavModeFlag, MavResult,
+        COMMAND_ACK_DATA, HEARTBEAT_DATA, MavAutopilot, MavCmd, MavModeFlag, MavResult, MavType,
         STATUSTEXT_DATA,
     };
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::rc::Rc;
-    use std::sync::mpsc::{self, Receiver};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Duration;
 
     /// What the next read does.
@@ -299,6 +357,8 @@ mod tests {
         Receive(MavMessage),
         /// A read timeout, after this much time has passed.
         Wait(Duration),
+        /// A read timeout, during which the operator types this line.
+        Type(&'static str),
     }
 
     /// Plays the script, then reports the connection closed.
@@ -308,6 +368,7 @@ mod tests {
         now: Rc<Cell<Instant>>,
         written: Rc<RefCell<Vec<u8>>>,
         fail_writes: bool,
+        keyboard: Sender<Input>,
     }
 
     impl Read for FakeStream {
@@ -326,6 +387,12 @@ mod tests {
                     }
                     Some(Step::Wait(time)) => {
                         self.now.set(self.now.get() + time);
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    Some(Step::Type(line)) => {
+                        self.keyboard
+                            .send(parse_line(line))
+                            .expect("receiver is alive");
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
                     None => return Ok(0),
@@ -363,6 +430,10 @@ mod tests {
 
     impl MissionClient for FakeMissionClient {
         fn busy(&self) -> bool {
+            false
+        }
+
+        fn unverified(&self) -> bool {
             false
         }
 
@@ -417,7 +488,7 @@ mod tests {
     /// One connection that plays `script`: how it ended, what was printed and what was sent.
     fn connect(
         parts: &mut Parts,
-        input: &Receiver<Input>,
+        (keyboard, input): (&Sender<Input>, &Receiver<Input>),
         now: &Rc<Cell<Instant>>,
         script: Vec<Step>,
         fail_writes: bool,
@@ -429,6 +500,7 @@ mod tests {
             now: Rc::clone(now),
             written: Rc::clone(&written),
             fail_writes,
+            keyboard: keyboard.clone(),
         };
         let mut printed = Vec::new();
         let error = run(Box::new(stream), parts, input, || now.get(), &mut printed)
@@ -452,7 +524,8 @@ mod tests {
             sender.send(parse_line(line)).expect("receiver is alive");
         }
         let now = Rc::new(Cell::new(Instant::now()));
-        let (error, printed, sent) = connect(&mut parts, &input, &now, script, fail_writes);
+        let (error, printed, sent) =
+            connect(&mut parts, (&sender, &input), &now, script, fail_writes);
         Ran {
             error,
             printed,
@@ -461,25 +534,16 @@ mod tests {
         }
     }
 
-    /// Learns the vehicle's state from `learn` on one connection, then types `line` on the next and
-    /// plays `script` there. `sent` and `printed` are from the second connection.
-    fn learn_then_type(learn: Vec<Step>, line: &str, script: Vec<Step>) -> Ran {
-        let (sender, input) = mpsc::channel();
-        let now = Rc::new(Cell::new(Instant::now()));
-        let mut parts = parts_of(make_vehicle());
-        connect(&mut parts, &input, &now, learn, false);
-        sender.send(parse_line(line)).expect("open");
-        let (error, printed, sent) = connect(&mut parts, &input, &now, script, false);
-        Ran {
-            error,
-            printed,
-            sent,
-            parts,
-        }
+    /// Plays `learn`, then types `line` and plays `script`, all on one connection.
+    fn learn_then_type(mut learn: Vec<Step>, line: &'static str, script: Vec<Step>) -> Ran {
+        learn.push(Step::Type(line));
+        learn.extend(script);
+        run_script(&[], learn, false)
     }
 
     fn heartbeat() -> Step {
         Step::Receive(MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            mavtype: MavType::MAV_TYPE_QUADROTOR,
             autopilot: MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
             base_mode: MavModeFlag::empty(),
             ..Default::default()
@@ -571,19 +635,16 @@ mod tests {
         run_parts(&[], vec![heartbeat()], false, parts);
 
         let seen = seen.borrow();
-        assert!(!seen.is_empty());
-        assert_eq!(seen.last(), Some(&(false, true)));
+        assert!(seen.contains(&(false, true)), "{seen:?}");
+        // The last word, once the connection has gone, is that there is no link.
+        assert_eq!(seen.last(), Some(&(false, false)));
     }
 
     #[test]
-    fn a_vehicle_heartbeat_brings_the_link_up_and_shows_status() {
+    fn a_vehicle_heartbeat_brings_the_link_up() {
         let ran = run_script(&[], vec![heartbeat()], false);
 
-        assert!(
-            ran.printed.starts_with("LINK OK\nSTABILIZE disarmed"),
-            "{:?}",
-            ran.printed
-        );
+        assert!(ran.printed.starts_with("LINK OK\n"), "{:?}", ran.printed);
         assert!(
             ran.sent
                 .iter()
@@ -593,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn silence_loses_the_link_and_stops_the_status() {
+    fn silence_loses_the_link() {
         let silence = LINK_TIMEOUT + Duration::from_secs(1);
         let ran = run_script(&[], vec![heartbeat(), Step::Wait(silence)], false);
 
@@ -616,7 +677,24 @@ mod tests {
         let ran = run_script(&["arm"], vec![heartbeat(), Step::Wait(ACK_TIMEOUT)], false);
 
         assert_eq!(ran.commands().len(), 2);
-        assert!(ran.printed.ends_with("arm: cancelled\n"), "{}", ran.printed);
+        assert!(ran.printed.contains("arm: abandoned"), "{}", ran.printed);
+    }
+
+    #[test]
+    fn land_typed_after_mission_fly_goes_before_the_rest_of_it() {
+        let set_mode = MavCmd::MAV_CMD_DO_SET_MODE;
+        let ran = run_script(
+            &["mission fly", "land"],
+            vec![
+                heartbeat(),
+                accepted(set_mode),
+                accepted(MavCmd::MAV_CMD_NAV_LAND),
+            ],
+            false,
+        );
+
+        assert_eq!(ran.commands(), [set_mode, MavCmd::MAV_CMD_NAV_LAND]);
+        assert!(ran.printed.contains("land: accepted"), "{}", ran.printed);
     }
 
     #[test]
@@ -707,7 +785,8 @@ mod tests {
 
         assert!(ran.printed.contains("flying the mission"));
         assert_eq!(ran.commands(), [MavCmd::MAV_CMD_DO_SET_MODE]);
-        assert_eq!(ran.printed.matches(": cancelled").count(), 4);
+        assert_eq!(ran.printed.matches(": abandoned").count(), 1);
+        assert_eq!(ran.printed.matches(": cancelled").count(), 3);
     }
 
     #[test]
@@ -727,6 +806,24 @@ mod tests {
             })
             .collect();
         assert_eq!(counted, [7]);
+    }
+
+    #[test]
+    fn a_mission_that_was_not_verified_is_not_flown() {
+        let mut script = positioned();
+        script.extend([Step::Type("mission square")]);
+        // The vehicle turns the upload down.
+        script.push(Step::Receive(MavMessage::MISSION_ACK(
+            mavlink::dialects::ardupilotmega::MISSION_ACK_DATA {
+                mavtype: mavlink::dialects::ardupilotmega::MavMissionResult::MAV_MISSION_NO_SPACE,
+                ..Default::default()
+            },
+        )));
+        script.push(Step::Type("mission fly"));
+        let ran = run_script(&[], script, false);
+
+        assert!(ran.printed.contains("not flying"), "{}", ran.printed);
+        assert!(ran.commands().is_empty(), "{:?}", ran.commands());
     }
 
     #[test]
@@ -777,9 +874,10 @@ mod tests {
     }
 
     /// Types `line` at a vehicle already flying in GUIDED.
-    fn fly_then_type(line: &str, script: Vec<Step>) -> Ran {
+    fn fly_then_type(line: &'static str, script: Vec<Step>) -> Ran {
         use mavlink::dialects::ardupilotmega::GLOBAL_POSITION_INT_DATA;
         let flying = Step::Receive(MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            mavtype: MavType::MAV_TYPE_QUADROTOR,
             autopilot: MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
             base_mode: MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED,
             custom_mode: 4,
@@ -802,6 +900,70 @@ mod tests {
                 .iter()
                 .any(|message| matches!(message, MavMessage::SET_POSITION_TARGET_LOCAL_NED(_)))
         );
+    }
+
+    #[test]
+    fn stop_in_guided_is_a_velocity_of_zero() {
+        let ran = fly_then_type("stop", vec![Step::Wait(Duration::ZERO)]);
+
+        assert!(ran.commands().is_empty(), "{:?}", ran.commands());
+        assert!(ran.sent.iter().any(|message| matches!(
+            message,
+            MavMessage::SET_POSITION_TARGET_LOCAL_NED(data) if data.vx == 0.0
+        )));
+    }
+
+    #[test]
+    fn stop_outside_guided_brakes_and_drops_a_waiting_mission() {
+        let set_mode = MavCmd::MAV_CMD_DO_SET_MODE;
+        let ran = run_script(&["mission fly", "stop"], vec![heartbeat()], false);
+
+        // GUIDED for the mission, then BRAKE: nothing else of the mission follows.
+        assert_eq!(ran.commands(), [set_mode, set_mode]);
+        assert!(ran.printed.contains("stopping with BRAKE mode"));
+        assert!(
+            ran.printed.contains("mission start: cancelled"),
+            "{}",
+            ran.printed
+        );
+    }
+
+    /// How many velocities are sent after typing `line` during a move.
+    fn velocities_while_moving_and_typing(line: &'static str) -> (usize, String) {
+        let ran = fly_then_type(
+            "move north 3 10",
+            vec![
+                Step::Type(line),
+                Step::Wait(Duration::from_millis(600)),
+                Step::Wait(Duration::from_millis(600)),
+            ],
+        );
+        let velocities = ran
+            .sent
+            .iter()
+            .filter(|m| matches!(m, MavMessage::SET_POSITION_TARGET_LOCAL_NED(_)))
+            .count();
+        // What was printed while the connection was up; losing it cancels a move as well.
+        let connected = ran.printed.split("LINK LOST").next().unwrap_or_default();
+        (velocities, connected.to_string())
+    }
+
+    #[test]
+    fn requests_that_leave_the_vehicle_alone_leave_a_move_running() {
+        for line in ["mission show", "yaw 90", "speed 3", "sethome", "arm"] {
+            let (velocities, printed) = velocities_while_moving_and_typing(line);
+            assert_eq!(velocities, 3, "{line}: {printed}");
+            assert!(!printed.contains("move cancelled"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_takes_over_cancels_a_move_and_says_so() {
+        for line in ["land", "pause", "loiter", "mission fly"] {
+            let (velocities, printed) = velocities_while_moving_and_typing(line);
+            assert_eq!(velocities, 1, "{line}: {printed}");
+            assert!(printed.contains("move cancelled"), "{line}: {printed}");
+        }
     }
 
     #[test]
@@ -838,6 +1000,98 @@ mod tests {
     }
 
     #[test]
+    fn nothing_known_from_an_old_connection_is_acted_on() {
+        let (sender, input) = mpsc::channel();
+        let now = Rc::new(Cell::new(Instant::now()));
+        let mut parts = parts_of(make_vehicle());
+        let channel = (&sender, &input);
+        let (_, first, _) = connect(&mut parts, channel, &now, vec![heartbeat()], false);
+        assert!(first.ends_with("LINK LOST\n"), "{first}");
+
+        // Back ten minutes later, to a connection that has said nothing yet.
+        now.set(now.get() + Duration::from_secs(600));
+        let silent = vec![Step::Type("arm"), Step::Type("mission square")];
+        let (_, printed, sent) = connect(&mut parts, channel, &now, silent, false);
+
+        assert_eq!(printed.matches("no vehicle yet").count(), 2, "{printed}");
+        assert!(!printed.contains("LINK"), "{printed}");
+        assert!(
+            sent.iter()
+                .all(|message| matches!(message, MavMessage::HEARTBEAT(_)))
+        );
+    }
+
+    #[test]
+    fn only_safety_commands_go_to_a_vehicle_not_yet_heard_again() {
+        let (sender, input) = mpsc::channel();
+        let now = Rc::new(Cell::new(Instant::now()));
+        let mut parts = parts_of(make_vehicle());
+        let channel = (&sender, &input);
+        connect(&mut parts, channel, &now, vec![heartbeat()], false);
+
+        let silent = vec![
+            Step::Type("takeoff 10"),
+            Step::Type("land"),
+            Step::Type("stop"),
+        ];
+        let (_, printed, sent) = connect(&mut parts, channel, &now, silent, false);
+
+        assert_eq!(printed.matches("no vehicle yet").count(), 1, "{printed}");
+        let commands: Vec<_> = sent
+            .iter()
+            .filter_map(|message| match message {
+                MavMessage::COMMAND_LONG(data) => Some((data.command, data.target_system)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                (MavCmd::MAV_CMD_NAV_LAND, 1),
+                (MavCmd::MAV_CMD_DO_SET_MODE, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_result_is_reported_even_if_the_next_send_fails() {
+        let mut vehicle = VehicleImpl::new(
+            make_session(make_telemetry()),
+            make_command_client(),
+            mission::make_mission_client(),
+            make_movement_client(),
+        );
+        // No connection, so the send fails, as it would on a broken one.
+        let output = command::Output {
+            send: vec![MavMessage::HEARTBEAT(Default::default())],
+            done: vec![command::Report {
+                command: Command::arm(),
+                outcome: Outcome::Accepted,
+                attempts: 1,
+            }],
+        };
+        let mut events = Vec::new();
+
+        assert!(vehicle.apply(output, &mut events).is_err());
+        assert_eq!(events.len(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_connection_silent_for_too_long_is_given_up() {
+        let quiet = Duration::from_secs(14);
+        let ran = run_script(
+            &[],
+            vec![heartbeat(), Step::Wait(quiet), Step::Wait(quiet)],
+            false,
+        );
+        assert_eq!(ran.error.kind(), io::ErrorKind::TimedOut);
+
+        // One that never says anything is given up too.
+        let ran = run_script(&[], vec![Step::Wait(quiet), Step::Wait(quiet)], false);
+        assert_eq!(ran.error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn a_failed_write_ends_the_connection() {
         let ran = run_script(&[], vec![heartbeat()], true);
 
@@ -846,14 +1100,17 @@ mod tests {
 
     #[test]
     fn abandoning_cancels_and_reports_every_command() {
-        let mut ran = run_script(&["arm", "land", "mission show"], vec![heartbeat()], false);
+        let typed = ["arm", "takeoff 10", "mission show"];
+        let mut ran = run_script(&typed, vec![heartbeat()], false);
 
-        let cancelled = "arm: cancelled\nland: cancelled\nmission download: cancelled\n";
-        assert!(ran.printed.ends_with(cancelled), "{}", ran.printed);
+        let ended = "takeoff to 10 m: cancelled\nmission download: cancelled\n";
+        assert!(ran.printed.contains("arm: abandoned"), "{}", ran.printed);
+        assert!(ran.printed.ends_with(ended), "{}", ran.printed);
 
-        let (_sender, input) = mpsc::channel();
+        let (sender, input) = mpsc::channel();
         let now = Rc::new(Cell::new(Instant::now()));
-        let (_, printed, _) = connect(&mut ran.parts, &input, &now, Vec::new(), false);
+        let channel = (&sender, &input);
+        let (_, printed, _) = connect(&mut ran.parts, channel, &now, Vec::new(), false);
         assert!(!printed.contains("cancelled"), "nothing is left: {printed}");
     }
 }

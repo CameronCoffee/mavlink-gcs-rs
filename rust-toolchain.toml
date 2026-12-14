@@ -1,0 +1,5 @@
+# The version everything is built and checked with, here, in Docker and in CI.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

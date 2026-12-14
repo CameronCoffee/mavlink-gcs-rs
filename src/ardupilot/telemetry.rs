@@ -4,14 +4,23 @@ use std::time::{Duration, Instant};
 
 use crate::vehicle::{Attitude, FlightMode, Position, VehicleState};
 use mavlink::MavHeader;
-use mavlink::dialects::ardupilotmega::{MavAutopilot, MavMessage, MavModeFlag};
+use mavlink::dialects::ardupilotmega::{
+    MavAutopilot, MavLandedState, MavMessage, MavModeFlag, MavType,
+};
 
 pub const LINK_TIMEOUT: Duration = Duration::from_secs(3);
+/// The autopilot itself, as opposed to a camera, gimbal or companion computer on the same vehicle.
+const AUTOPILOT_COMPONENT: u8 = 1;
 
 #[derive(Debug, Default)]
 struct TelemetryImpl {
-    /// System id of the vehicle we locked onto: the first autopilot heartbeat seen.
+    /// System id of the vehicle we locked onto: the first autopilot heartbeat seen on this
+    /// connection.
     target: Option<u8>,
+    /// The one followed on an earlier connection.
+    previous: Option<u8>,
+    /// Whether an unsupported autopilot has been mentioned on this connection.
+    mentioned_unsupported: bool,
     last_heartbeat: Option<Instant>,
     state: VehicleState,
 }
@@ -22,10 +31,19 @@ pub trait Telemetry {
 
     fn target(&self) -> Option<u8>;
 
+    /// The vehicle being followed, or the one followed before the connection was lost. Only for
+    /// commands that are safe to send without hearing from it.
+    fn last_target(&self) -> Option<u8>;
+
     /// True while vehicle heartbeats keep arriving within the timeout.
     fn link_ok(&self, now: Instant) -> bool;
 
-    fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant);
+    /// Applies a message. Returns something to tell the operator, if there is anything.
+    fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) -> Option<String>;
+
+    /// The connection has gone or is new: forgets which vehicle was being followed. Its last known
+    /// state stays, for display, until a vehicle is heard again.
+    fn unlock(&mut self);
 }
 
 pub fn make_telemetry() -> Box<dyn Telemetry> {
@@ -41,35 +59,56 @@ impl Telemetry for TelemetryImpl {
         self.target
     }
 
+    fn last_target(&self) -> Option<u8> {
+        self.target.or(self.previous)
+    }
+
     fn link_ok(&self, now: Instant) -> bool {
         self.last_heartbeat
             .is_some_and(|last| now.duration_since(last) <= LINK_TIMEOUT)
     }
 
-    fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) {
-        let Ok(sender) = u8::try_from(header.system_id) else {
-            return;
-        };
+    fn handle(&mut self, header: &MavHeader, message: &MavMessage, now: Instant) -> Option<String> {
+        let sender = u8::try_from(header.system_id).ok()?;
+        if header.component_id != AUTOPILOT_COMPONENT {
+            return None;
+        }
 
         if let MavMessage::HEARTBEAT(heartbeat) = message {
-            // Ground stations and cameras send heartbeats too; only an autopilot is a vehicle.
+            // Ground stations send heartbeats too; only an autopilot is a vehicle.
             if heartbeat.autopilot == MavAutopilot::MAV_AUTOPILOT_INVALID {
-                return;
+                return None;
             }
-            if *self.target.get_or_insert(sender) != sender {
-                return;
+            // The mode numbers, and so the commands, are only right for ArduPilot's copters.
+            if heartbeat.autopilot != MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA
+                || !is_copter(heartbeat.mavtype)
+            {
+                return (!std::mem::replace(&mut self.mentioned_unsupported, true)).then(|| {
+                    format!(
+                        "ignoring system {sender}: not an ArduPilot copter ({:?}, {:?})",
+                        heartbeat.mavtype, heartbeat.autopilot
+                    )
+                });
+            }
+            if self.target.is_none() {
+                // Nothing known from before may be taken as true of this vehicle now.
+                self.state = VehicleState::default();
+                self.target = Some(sender);
+            }
+            if self.target != Some(sender) {
+                return None;
             }
             self.last_heartbeat = Some(now);
             self.state.mode = flight_mode(heartbeat.custom_mode);
             self.state.armed = heartbeat
                 .base_mode
                 .contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
-            return;
+            return None;
         }
 
         // Ignore data until locked on, and from any other system on the link.
         if self.target != Some(sender) {
-            return;
+            return None;
         }
 
         match message {
@@ -104,50 +143,73 @@ impl Telemetry for TelemetryImpl {
                 self.state.satellites =
                     (data.satellites_visible != u8::MAX).then_some(data.satellites_visible);
             }
+            MavMessage::EXTENDED_SYS_STATE(data) => {
+                self.state.airborne = match data.landed_state {
+                    MavLandedState::MAV_LANDED_STATE_ON_GROUND => Some(false),
+                    MavLandedState::MAV_LANDED_STATE_IN_AIR
+                    | MavLandedState::MAV_LANDED_STATE_TAKEOFF
+                    | MavLandedState::MAV_LANDED_STATE_LANDING => Some(true),
+                    MavLandedState::MAV_LANDED_STATE_UNDEFINED => None,
+                };
+            }
             MavMessage::MISSION_CURRENT(data) => self.state.mission_current = Some(data.seq),
             MavMessage::MISSION_ITEM_REACHED(data) => self.state.mission_reached = Some(data.seq),
             _ => {}
         }
+        None
     }
+
+    fn unlock(&mut self) {
+        self.previous = self.target.take().or(self.previous);
+        self.last_heartbeat = None;
+        self.mentioned_unsupported = false;
+    }
+}
+
+/// The kinds of aircraft ArduPilot's copter firmware says it is.
+fn is_copter(kind: MavType) -> bool {
+    matches!(
+        kind,
+        MavType::MAV_TYPE_QUADROTOR
+            | MavType::MAV_TYPE_HEXAROTOR
+            | MavType::MAV_TYPE_OCTOROTOR
+            | MavType::MAV_TYPE_TRICOPTER
+            | MavType::MAV_TYPE_COAXIAL
+            | MavType::MAV_TYPE_HELICOPTER
+            | MavType::MAV_TYPE_DECAROTOR
+            | MavType::MAV_TYPE_DODECAROTOR
+    )
 }
 
 /// ArduCopter's numbers for the flight modes.
-const COPTER_MODES: [(u32, FlightMode); 17] = [
-    (0, FlightMode::Stabilize),
-    (1, FlightMode::Acro),
-    (2, FlightMode::AltHold),
-    (3, FlightMode::Auto),
-    (4, FlightMode::Guided),
-    (5, FlightMode::Loiter),
-    (6, FlightMode::Rtl),
-    (7, FlightMode::Circle),
-    (9, FlightMode::Land),
-    (11, FlightMode::Drift),
-    (13, FlightMode::Sport),
-    (14, FlightMode::Flip),
-    (15, FlightMode::Autotune),
-    (16, FlightMode::PosHold),
-    (17, FlightMode::Brake),
-    (18, FlightMode::Throw),
-    (21, FlightMode::SmartRtl),
-];
-
-fn flight_mode(number: u32) -> FlightMode {
-    COPTER_MODES
-        .iter()
-        .find(|(known, _)| *known == number)
-        .map_or(FlightMode::Unknown(number), |&(_, mode)| mode)
+pub fn mode_number(mode: FlightMode) -> u32 {
+    match mode {
+        FlightMode::Stabilize => 0,
+        FlightMode::Acro => 1,
+        FlightMode::AltHold => 2,
+        FlightMode::Auto => 3,
+        FlightMode::Guided => 4,
+        FlightMode::Loiter => 5,
+        FlightMode::Rtl => 6,
+        FlightMode::Circle => 7,
+        FlightMode::Land => 9,
+        FlightMode::Drift => 11,
+        FlightMode::Sport => 13,
+        FlightMode::Flip => 14,
+        FlightMode::Autotune => 15,
+        FlightMode::PosHold => 16,
+        FlightMode::Brake => 17,
+        FlightMode::Throw => 18,
+        FlightMode::SmartRtl => 21,
+        FlightMode::Unknown(number) => number,
+    }
 }
 
-pub fn mode_number(mode: FlightMode) -> u32 {
-    if let FlightMode::Unknown(number) = mode {
-        return number;
-    }
-    COPTER_MODES
-        .iter()
-        .find(|(_, known)| *known == mode)
-        .map(|&(number, _)| number)
-        .expect("every named mode has a number")
+fn flight_mode(number: u32) -> FlightMode {
+    FlightMode::NAMED
+        .into_iter()
+        .find(|&mode| mode_number(mode) == number)
+        .unwrap_or(FlightMode::Unknown(number))
 }
 
 #[cfg(test)]
@@ -167,6 +229,7 @@ pub(crate) mod tests {
 
     pub(crate) fn heartbeat(base_mode: MavModeFlag) -> MavMessage {
         MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            mavtype: MavType::MAV_TYPE_QUADROTOR,
             autopilot: MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
             base_mode,
             custom_mode: 4,
@@ -209,6 +272,46 @@ pub(crate) mod tests {
 
         assert_eq!(telemetry.target(), None);
         assert!(!telemetry.link_ok(now));
+    }
+
+    #[test]
+    fn only_an_ardupilot_copter_is_followed_and_others_are_mentioned_once() {
+        let beat = |mavtype, autopilot| {
+            MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+                mavtype,
+                autopilot,
+                ..Default::default()
+            })
+        };
+        let ardupilot = MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA;
+        for other in [
+            beat(MavType::MAV_TYPE_FIXED_WING, ardupilot),
+            beat(MavType::MAV_TYPE_QUADROTOR, MavAutopilot::MAV_AUTOPILOT_PX4),
+        ] {
+            let mut telemetry = TelemetryImpl::default();
+            let now = Instant::now();
+            let told = telemetry.handle(&from(1), &other, now).expect("said why");
+            assert!(told.starts_with("ignoring system 1: not an ArduPilot copter"));
+            assert_eq!(telemetry.handle(&from(1), &other, now), None);
+            assert_eq!(telemetry.target(), None);
+        }
+    }
+
+    #[test]
+    fn only_the_autopilot_component_speaks_for_the_vehicle() {
+        let mut telemetry = TelemetryImpl::default();
+        let now = Instant::now();
+        let camera = MavHeader {
+            component_id: 100,
+            ..from(1)
+        };
+        telemetry.handle(&camera, &heartbeat(MavModeFlag::empty()), now);
+        assert_eq!(telemetry.target(), None);
+
+        telemetry.handle(&from(1), &heartbeat(MavModeFlag::empty()), now);
+        let armed = heartbeat(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
+        telemetry.handle(&camera, &armed, now);
+        assert!(!telemetry.state().armed);
     }
 
     #[test]
@@ -324,6 +427,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unlocking_keeps_the_old_state_only_until_a_vehicle_is_heard_again() {
+        let mut telemetry = TelemetryImpl::default();
+        let now = Instant::now();
+        telemetry.handle(&from(1), &heartbeat(MavModeFlag::empty()), now);
+        telemetry.handle(&from(1), &position(10_000), now);
+
+        telemetry.unlock();
+        assert_eq!(telemetry.target(), None);
+        assert_eq!(telemetry.last_target(), Some(1));
+        telemetry.unlock(); // a second failed connection forgets nothing more
+        assert_eq!(telemetry.last_target(), Some(1));
+        assert!(!telemetry.link_ok(now));
+        assert!(telemetry.state().position.is_some(), "still shown");
+        telemetry.handle(&from(1), &position(20_000), now);
+        let height = telemetry.state().position.map(|p| p.relative_altitude_m);
+        assert_eq!(height, Some(10.0), "data is ignored until a heartbeat");
+
+        // Another system may be followed now, and starts from nothing.
+        telemetry.handle(&from(2), &heartbeat(MavModeFlag::empty()), now);
+        assert_eq!(telemetry.target(), Some(2));
+        assert_eq!(telemetry.state().position, None);
+    }
+
+    #[test]
+    fn the_landed_state_says_whether_it_is_airborne() {
+        use mavlink::dialects::ardupilotmega::EXTENDED_SYS_STATE_DATA;
+        let mut telemetry = TelemetryImpl::default();
+        let now = Instant::now();
+        telemetry.handle(&from(1), &heartbeat(MavModeFlag::empty()), now);
+        for (landed_state, airborne) in [
+            (MavLandedState::MAV_LANDED_STATE_ON_GROUND, Some(false)),
+            (MavLandedState::MAV_LANDED_STATE_IN_AIR, Some(true)),
+            (MavLandedState::MAV_LANDED_STATE_UNDEFINED, None),
+        ] {
+            let message = MavMessage::EXTENDED_SYS_STATE(EXTENDED_SYS_STATE_DATA {
+                landed_state,
+                ..Default::default()
+            });
+            telemetry.handle(&from(1), &message, now);
+            assert_eq!(telemetry.state().airborne, airborne);
+        }
+    }
+
+    #[test]
     fn mission_progress_is_recorded() {
         use mavlink::dialects::ardupilotmega::{MISSION_CURRENT_DATA, MISSION_ITEM_REACHED_DATA};
         let mut telemetry = TelemetryImpl::default();
@@ -359,8 +506,9 @@ pub(crate) mod tests {
             assert_eq!(flight_mode(number).to_string(), name);
             assert_eq!(mode_number(flight_mode(number)), number);
         }
-        for &(number, mode) in &COPTER_MODES {
-            assert_eq!(mode_number(mode), number);
+        // No two modes may share a number, or one would be read back as the other.
+        for mode in FlightMode::NAMED {
+            assert_eq!(flight_mode(mode_number(mode)), mode);
         }
     }
 }

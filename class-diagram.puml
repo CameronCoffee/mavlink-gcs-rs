@@ -8,11 +8,22 @@ skinparam nodesep 35
 skinparam ranksep 55
 hide empty members
 
-package "gui and fleet" {
+package "programs" {
+  class "bin/gui" as bin_gui <<program>> {
+    spawns a station per vehicle
+  }
+  class "main" as console_main <<program>> {
+    one vehicle: console::spawn_input
+    and StatusPrinter
+  }
+}
+
+package "window  (gui feature)" {
   class GcsApp {
-    +start(ctx, fleet, make_vehicle)
+    +new(stations)
     +ui()
   }
+  class QuitGuard
   class VehicleWindow {
     title : String
     name : String
@@ -20,34 +31,53 @@ package "gui and fleet" {
     hidden : AtomicBool
   }
   class VehiclePanel {
-    name : String
-    snapshots : Receiver<Snapshot>
-    lines : Receiver<String>
-    commands : Sender<Input>
     log : VecDeque<String>
+    asked_to_fly : Option<Instant>
     --
-    start(ctx, viewport, address, make_vehicle)
+    new(station)
     show(ui)
   }
   class Form <<struct>>
+}
+
+package "running a station" {
+  class StationHandle {
+    +address : VehicleAddress
+    +commands : Sender<Input>
+    +snapshots : Receiver<Snapshot>
+    +lines : Receiver<String>
+    --
+    +spawn(address, make_vehicle, flight_log, wake)
+  }
   class Snapshot {
     +state : VehicleState
     +link_ok : bool
+    +at : Option<Instant>
+    --
+    +live(now) : bool
   }
   class VehicleAddress {
     +name : String
     +host : String
     +port : u16
   }
-}
-
-package "worker and console" {
   class worker <<module>> {
     +spawn_station(address, make_vehicle, on_state, on_line) : Sender<Input>
+  }
+  class flight_log <<module>> {
+    stamped(time, line) : String
+    write_record(log, time, name, line)
+  }
+  class connect <<module>> {
+    +serve_forever(host, port, parts, input, out)
+    connect(host, port) : TcpStream
   }
   class console <<module>> {
     +parse_line(line) : Input
     +spawn_input(reader) : Receiver<Input>
+  }
+  class StatusPrinter {
+    +line(state, link_ok, now) : Option<String>
   }
 }
 
@@ -58,6 +88,7 @@ package "station" {
   enum Input <<enum>> {
     Request
     Message
+    Quit
   }
   class Parts {
     +vehicle : Box<dyn Vehicle>
@@ -69,10 +100,9 @@ package "vehicle  (no protocol)" {
   interface Vehicle <<trait>> {
     connected(stream : Box<dyn ByteStream>)
     poll(clock, events) : io::Result<()>
-    command(command, now, events)
-    fly(movement, now)
-    mission(request, now, events)
-    halt()
+    command(command, now, events) : Result<(), RequestError>
+    fly(movement, now, events) : Result<(), RequestError>
+    mission(request, now, events) : Result<(), RequestError>
     state() : &VehicleState
     link_ok(now) : bool
     disconnected(events)
@@ -96,9 +126,30 @@ package "vehicle  (no protocol)" {
     Show
     Fly
   }
+  enum RequestError <<enum>> {
+    Refused
+    Link
+  }
+  enum Refusal <<enum>> {
+    NoVehicle
+    NotAirborne
+    ... 7 more
+  }
+  enum MissionEvent <<enum>> {
+    Uploaded, Verified
+    Mismatch, Downloaded
+    UploadFailed, DownloadFailed
+  }
+  class OutOfRange
+  class Destination <<struct>>
+  class Velocity <<struct>>
+  class Square <<struct>>
   enum Event <<enum>> {
     LinkUp
     LinkLost
+    Braking
+    MoveCancelled
+    Ignored
     ItemReached
     CommandFinished
     Mission
@@ -111,10 +162,12 @@ package "vehicle  (no protocol)" {
     Unsupported
     Failed
     Cancelled
+    Abandoned
     TimedOut
   }
   class VehicleState {
     +armed : bool
+    +airborne : Option<bool>
     +mode : FlightMode
     +position : Option<Position>
     +attitude : Option<Attitude>
@@ -151,14 +204,17 @@ package "ardupilot  (all the MAVLink)" {
   interface Session <<trait>> {
     telemetry()
     reconnected()
+    disconnected()
     receive(header, message, now)
     tick(now)
   }
   interface Telemetry <<trait>> {
     state()
     target()
+    last_target()
     link_ok(now)
     handle(header, message, now)
+    unlock()
   }
   interface CommandClient <<trait>> {
     submit(target, command, now)
@@ -166,9 +222,11 @@ package "ardupilot  (all the MAVLink)" {
     handle(header, message, now)
     tick(now)
     cancel_all()
+    busy()
   }
   interface MissionClient <<trait>> {
     busy()
+    unverified()
     upload(target, items, now)
     download(target, now)
     handle(header, message, now)
@@ -179,6 +237,7 @@ package "ardupilot  (all the MAVLink)" {
     start(movement, target, state, now)
     tick(state, link_ok, now)
     cancel()
+    moving()
   }
   class "LinkImpl<S>" as LinkImpl
   class "MavlinkReader<S>" as MavlinkReader <<mavlink crate>>
@@ -189,17 +248,25 @@ package "ardupilot  (all the MAVLink)" {
   class MovementClientImpl
 }
 
+' Starting up and connecting
+bin_gui ..> StationHandle : 1. spawn
+bin_gui ..> GcsApp : 2. new(stations)
+StationHandle ..> worker : 3. spawn_station
+worker ..> connect : 4. on a new thread:\nserve_forever
+connect ..> station : 5. connects TCP,\nthen run
+console_main ..> connect : serve_forever
+
 ' Windows
 GcsApp *-- "1..4" VehicleWindow
+GcsApp *-- QuitGuard
 VehicleWindow *-- "1" VehiclePanel
 VehiclePanel *-- Form
+VehiclePanel *-- StationHandle
 VehiclePanel o-- Snapshot : latest
-GcsApp ..> VehicleAddress : uses
-VehiclePanel ..> worker : spawn_station
 VehiclePanel ..> console : typed box
-VehiclePanel ..> Input : sends
+StationHandle *-- VehicleAddress
+StationHandle ..> flight_log : each line
 worker ..> Parts : its thread owns one
-worker ..> station : calls run via connect::serve_forever
 console ..> Input : makes
 station ..> Input : receives
 station ..> Parts : drives
@@ -218,7 +285,16 @@ Vehicle ..> Event
 Vehicle ..> VehicleState
 Event ..> Command
 Event ..> Outcome
-Movement ..> Direction
+Event ..> MissionEvent
+Vehicle ..> RequestError
+RequestError ..> Refusal
+Command ..> OutOfRange
+Movement ..> OutOfRange
+MissionRequest ..> OutOfRange
+Movement ..> Destination
+Movement ..> Velocity
+MissionRequest ..> Square
+Velocity ..> Direction
 VehicleState *-- FlightMode
 VehicleState *-- "0..1" Position
 VehicleState *-- "0..1" Attitude
