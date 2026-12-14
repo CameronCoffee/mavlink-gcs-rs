@@ -15,8 +15,8 @@ const PUBLISH_PERIOD: Duration = Duration::from_millis(100);
 /// peer doesn't always close the connection.
 const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 
-/// The parts the station drives. They outlive any one connection.
-pub struct Parts {
+/// A ground station for one vehicle. It outlives any one connection.
+pub struct Station {
     pub vehicle: Box<dyn Vehicle>,
     /// Told the latest vehicle state and whether the link is up, ten times a second while
     /// connected, and once with the link down when a connection ends. How to show it is the front
@@ -36,68 +36,81 @@ pub enum Input {
     Quit,
 }
 
-/// Serves one connection until it fails or goes silent, or the operator asks to quit, which is the
-/// only way it returns `Ok`. Before returning, it cancels anything unfinished and says what was
-/// cancelled.
-pub fn run(
-    stream: Box<dyn ByteStream>,
-    parts: &mut Parts,
-    input: &Receiver<Input>,
-    clock: impl FnMut() -> Instant,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    let served = serve(stream, parts, input, clock, out);
-    let abandoned = abandon(parts, out);
-    served.and(abandoned) // the reason the connection failed comes first
-}
+impl Station {
+    /// Serves one connection until it fails or goes silent, or the operator asks to quit, which is the
+    /// only way it returns `Ok`. Before returning, it cancels anything unfinished and says what was
+    /// cancelled.
+    pub fn run(
+        &mut self,
+        stream: Box<dyn ByteStream>,
+        input: &Receiver<Input>,
+        clock: impl FnMut() -> Instant,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let served = self.serve(stream, input, clock, out);
+        let abandoned = self.abandon(out);
+        served.and(abandoned) // the reason the connection failed comes first
+    }
 
-fn serve(
-    stream: Box<dyn ByteStream>,
-    parts: &mut Parts,
-    input: &Receiver<Input>,
-    mut clock: impl FnMut() -> Instant,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    let vehicle = parts.vehicle.as_mut();
-    vehicle.connected(stream);
-    let mut next_publish = clock();
-    let mut linked_at = next_publish;
-    let mut events = Vec::new();
+    fn serve(
+        &mut self,
+        stream: Box<dyn ByteStream>,
+        input: &Receiver<Input>,
+        mut clock: impl FnMut() -> Instant,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let vehicle = self.vehicle.as_mut();
+        vehicle.connected(stream);
+        let mut next_publish = clock();
+        let mut linked_at = next_publish;
+        let mut events = Vec::new();
 
-    loop {
-        let polled = vehicle.poll(&mut clock, &mut events);
-        print(&mut events, out)?; // whatever happened before any failure
-        polled?;
+        loop {
+            let polled = vehicle.poll(&mut clock, &mut events);
+            print(&mut events, out)?; // whatever happened before any failure
+            polled?;
 
-        let now = clock();
-        if vehicle.link_ok(now) {
-            linked_at = now;
-        } else if now.duration_since(linked_at) >= SILENCE_LIMIT {
-            let silent = format!("no vehicle heard for {} s", SILENCE_LIMIT.as_secs());
-            return Err(io::Error::new(io::ErrorKind::TimedOut, silent));
-        }
-        while let Ok(next) = input.try_recv() {
-            match next {
-                Input::Request(request) => obey(request, vehicle, now, out)?,
-                Input::Message(text) => writeln!(out, "{text}")?,
-                Input::Quit => {
-                    if vehicle.state().armed {
-                        let warning = "quitting: the vehicle is armed and carries on without this \
-                                       station";
-                        writeln!(out, "{warning}")?;
+            let now = clock();
+            if vehicle.link_ok(now) {
+                linked_at = now;
+            } else if now.duration_since(linked_at) >= SILENCE_LIMIT {
+                let silent = format!("no vehicle heard for {} s", SILENCE_LIMIT.as_secs());
+                return Err(io::Error::new(io::ErrorKind::TimedOut, silent));
+            }
+            while let Ok(next) = input.try_recv() {
+                match next {
+                    Input::Request(request) => obey(request, vehicle, now, out)?,
+                    Input::Message(text) => writeln!(out, "{text}")?,
+                    Input::Quit => {
+                        if vehicle.state().armed {
+                            let warning = "quitting: the vehicle is armed and carries on without this \
+                                           station";
+                            writeln!(out, "{warning}")?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                }
+            }
+
+            if now >= next_publish {
+                next_publish = now + PUBLISH_PERIOD;
+                let link_ok = vehicle.link_ok(now);
+                if let Some(observer) = self.on_state.as_mut() {
+                    observer(vehicle.state(), link_ok);
                 }
             }
         }
+    }
 
-        if now >= next_publish {
-            next_publish = now + PUBLISH_PERIOD;
-            let link_ok = vehicle.link_ok(now);
-            if let Some(observer) = parts.on_state.as_mut() {
-                observer(vehicle.state(), link_ok);
-            }
+    /// Cancels anything unfinished after a connection has failed, and says what was cancelled.
+    fn abandon(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let mut events = Vec::new();
+        self.vehicle.disconnected(&mut events);
+        // Or a display would go on showing the link as it last was.
+        if let Some(observer) = self.on_state.as_mut() {
+            observer(self.vehicle.state(), false);
         }
+        print(&mut events, out)
     }
 }
 
@@ -139,17 +152,6 @@ fn print(events: &mut Vec<Event>, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "{event}")?;
     }
     Ok(())
-}
-
-/// Cancels anything unfinished after a connection has failed, and says what was cancelled.
-fn abandon(parts: &mut Parts, out: &mut impl Write) -> io::Result<()> {
-    let mut events = Vec::new();
-    parts.vehicle.disconnected(&mut events);
-    // Or a display would go on showing the link as it last was.
-    if let Some(observer) = parts.on_state.as_mut() {
-        observer(parts.vehicle.state(), false);
-    }
-    print(&mut events, out)
 }
 
 #[cfg(test)]
@@ -266,7 +268,7 @@ mod tests {
     /// and asked of it.
     fn typed(lines: &[&str], refusal: Option<Refusal>) -> (String, Vec<Call>) {
         let (vehicle, calls) = make_fake_vehicle(vec![Vec::new()], refusal);
-        let mut parts = Parts {
+        let mut station = Station {
             vehicle,
             on_state: None,
         };
@@ -276,7 +278,7 @@ mod tests {
         }
         let mut printed = Vec::new();
         let stream = Box::new(Cursor::new(Vec::new()));
-        let _ = run(stream, &mut parts, &input, Instant::now, &mut printed);
+        let _ = station.run(stream, &input, Instant::now, &mut printed);
         let calls = calls.take();
         (String::from_utf8(printed).expect("text"), calls)
     }
@@ -326,7 +328,7 @@ mod tests {
     #[test]
     fn quitting_ends_without_an_error_and_cancels_what_was_unfinished() {
         let (vehicle, calls) = make_fake_vehicle(vec![Vec::new()], None);
-        let mut parts = Parts {
+        let mut station = Station {
             vehicle,
             on_state: None,
         };
@@ -336,7 +338,7 @@ mod tests {
         let mut printed = Vec::new();
         let stream = Box::new(Cursor::new(Vec::new()));
 
-        let ended = run(stream, &mut parts, &input, Instant::now, &mut printed);
+        let ended = station.run(stream, &input, Instant::now, &mut printed);
 
         assert!(ended.is_ok());
         assert!(calls.borrow().is_empty(), "nothing typed after is acted on");
@@ -348,14 +350,14 @@ mod tests {
         let (vehicle, _) = make_fake_vehicle(vec![Vec::new()], None);
         let seen = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&seen);
-        let mut parts = Parts {
+        let mut station = Station {
             vehicle,
             on_state: Some(Box::new(move |_, link_ok| sink.borrow_mut().push(link_ok))),
         };
         let (_sender, input) = mpsc::channel();
         let stream = Box::new(Cursor::new(Vec::new()));
 
-        let _ = run(stream, &mut parts, &input, Instant::now, &mut Vec::new());
+        let _ = station.run(stream, &input, Instant::now, &mut Vec::new());
 
         // The fake vehicle always says its link is up, so the last word is the station's.
         assert_eq!(*seen.borrow(), [true, false]);
@@ -364,7 +366,7 @@ mod tests {
     #[test]
     fn events_are_shown_including_those_just_before_a_failure() {
         let (vehicle, _) = make_fake_vehicle(vec![vec![Event::ItemReached(4)]], None);
-        let mut parts = Parts {
+        let mut station = Station {
             vehicle,
             on_state: None,
         };
@@ -372,7 +374,8 @@ mod tests {
         let mut printed = Vec::new();
         let stream = Box::new(Cursor::new(Vec::new()));
 
-        let error = run(stream, &mut parts, &input, Instant::now, &mut printed)
+        let error = station
+            .run(stream, &input, Instant::now, &mut printed)
             .expect_err("run only ends with an error");
 
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);

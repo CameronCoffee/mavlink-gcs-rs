@@ -8,7 +8,7 @@ use std::time::Instant;
 use mavlink_gcs::ardupilot::make_vehicle;
 use mavlink_gcs::connect::serve_forever;
 use mavlink_gcs::console::{StatusPrinter, parse_args, spawn_input};
-use mavlink_gcs::station::Parts;
+use mavlink_gcs::station::Station;
 
 fn main() -> io::Result<()> {
     let (host, port) = match parse_args(std::env::args().skip(1)) {
@@ -28,10 +28,10 @@ fn main() -> io::Result<()> {
     };
     // The vehicle outlives any one connection. "quit" or Ctrl-C ends the program. This is the one
     // place that chooses how the vehicle is spoken to.
-    let mut parts = Parts {
+    let mut station = Station {
         vehicle: make_vehicle(),
         on_state: Some(Box::new(show_status)),
     };
     let input = spawn_input(BufReader::new(io::stdin()));
-    serve_forever(&host, port, &mut parts, &input, &mut io::stdout())
+    serve_forever(&host, port, &mut station, &input, &mut io::stdout())
 }

@@ -338,7 +338,7 @@ mod tests {
     use crate::ardupilot::session::make_session;
     use crate::ardupilot::telemetry::{LINK_TIMEOUT, make_telemetry};
     use crate::console::{HELP, parse_line};
-    use crate::station::{Input, Parts, StateObserver, run};
+    use crate::station::{Input, StateObserver, Station};
     use crate::vehicle::Outcome;
     use mavlink::dialects::ardupilotmega::{
         COMMAND_ACK_DATA, HEARTBEAT_DATA, MavAutopilot, MavCmd, MavModeFlag, MavResult, MavType,
@@ -420,7 +420,7 @@ mod tests {
         error: io::Error,
         printed: String,
         sent: Vec<MavMessage>,
-        parts: Parts,
+        station: Station,
     }
 
     /// Stands in for the mission client: answers the first message it is given with `on_message`.
@@ -464,8 +464,8 @@ mod tests {
         })
     }
 
-    fn parts_of(vehicle: Box<dyn Vehicle>) -> Parts {
-        Parts {
+    fn station_of(vehicle: Box<dyn Vehicle>) -> Station {
+        Station {
             vehicle,
             on_state: None,
         }
@@ -487,7 +487,7 @@ mod tests {
 
     /// One connection that plays `script`: how it ended, what was printed and what was sent.
     fn connect(
-        parts: &mut Parts,
+        station: &mut Station,
         (keyboard, input): (&Sender<Input>, &Receiver<Input>),
         now: &Rc<Cell<Instant>>,
         script: Vec<Step>,
@@ -503,7 +503,8 @@ mod tests {
             keyboard: keyboard.clone(),
         };
         let mut printed = Vec::new();
-        let error = run(Box::new(stream), parts, input, || now.get(), &mut printed)
+        let error = station
+            .run(Box::new(stream), input, || now.get(), &mut printed)
             .expect_err("run only ends with an error");
 
         let mut decoder = make_link(io::Cursor::new(written.take()));
@@ -515,22 +516,27 @@ mod tests {
     }
 
     fn run_script(typed: &[&str], script: Vec<Step>, fail_writes: bool) -> Ran {
-        run_parts(typed, script, fail_writes, parts_of(make_vehicle()))
+        run_station(typed, script, fail_writes, station_of(make_vehicle()))
     }
 
-    fn run_parts(typed: &[&str], script: Vec<Step>, fail_writes: bool, mut parts: Parts) -> Ran {
+    fn run_station(
+        typed: &[&str],
+        script: Vec<Step>,
+        fail_writes: bool,
+        mut station: Station,
+    ) -> Ran {
         let (sender, input) = mpsc::channel();
         for line in typed {
             sender.send(parse_line(line)).expect("receiver is alive");
         }
         let now = Rc::new(Cell::new(Instant::now()));
         let (error, printed, sent) =
-            connect(&mut parts, (&sender, &input), &now, script, fail_writes);
+            connect(&mut station, (&sender, &input), &now, script, fail_writes);
         Ran {
             error,
             printed,
             sent,
-            parts,
+            station,
         }
     }
 
@@ -613,7 +619,7 @@ mod tests {
             make_movement_client(),
         );
 
-        let ran = run_parts(&[], vec![heartbeat()], false, parts_of(Box::new(vehicle)));
+        let ran = run_station(&[], vec![heartbeat()], false, station_of(Box::new(vehicle)));
 
         assert!(
             ran.printed
@@ -629,10 +635,10 @@ mod tests {
         let sink = Rc::clone(&seen);
         let observer: StateObserver =
             Box::new(move |state, link_ok| sink.borrow_mut().push((state.armed, link_ok)));
-        let mut parts = parts_of(make_vehicle());
-        parts.on_state = Some(observer);
+        let mut station = station_of(make_vehicle());
+        station.on_state = Some(observer);
 
-        run_parts(&[], vec![heartbeat()], false, parts);
+        run_station(&[], vec![heartbeat()], false, station);
 
         let seen = seen.borrow();
         assert!(seen.contains(&(false, true)), "{seen:?}");
@@ -1003,15 +1009,15 @@ mod tests {
     fn nothing_known_from_an_old_connection_is_acted_on() {
         let (sender, input) = mpsc::channel();
         let now = Rc::new(Cell::new(Instant::now()));
-        let mut parts = parts_of(make_vehicle());
+        let mut station = station_of(make_vehicle());
         let channel = (&sender, &input);
-        let (_, first, _) = connect(&mut parts, channel, &now, vec![heartbeat()], false);
+        let (_, first, _) = connect(&mut station, channel, &now, vec![heartbeat()], false);
         assert!(first.ends_with("LINK LOST\n"), "{first}");
 
         // Back ten minutes later, to a connection that has said nothing yet.
         now.set(now.get() + Duration::from_secs(600));
         let silent = vec![Step::Type("arm"), Step::Type("mission square")];
-        let (_, printed, sent) = connect(&mut parts, channel, &now, silent, false);
+        let (_, printed, sent) = connect(&mut station, channel, &now, silent, false);
 
         assert_eq!(printed.matches("no vehicle yet").count(), 2, "{printed}");
         assert!(!printed.contains("LINK"), "{printed}");
@@ -1025,16 +1031,16 @@ mod tests {
     fn only_safety_commands_go_to_a_vehicle_not_yet_heard_again() {
         let (sender, input) = mpsc::channel();
         let now = Rc::new(Cell::new(Instant::now()));
-        let mut parts = parts_of(make_vehicle());
+        let mut station = station_of(make_vehicle());
         let channel = (&sender, &input);
-        connect(&mut parts, channel, &now, vec![heartbeat()], false);
+        connect(&mut station, channel, &now, vec![heartbeat()], false);
 
         let silent = vec![
             Step::Type("takeoff 10"),
             Step::Type("land"),
             Step::Type("stop"),
         ];
-        let (_, printed, sent) = connect(&mut parts, channel, &now, silent, false);
+        let (_, printed, sent) = connect(&mut station, channel, &now, silent, false);
 
         assert_eq!(printed.matches("no vehicle yet").count(), 1, "{printed}");
         let commands: Vec<_> = sent
@@ -1110,7 +1116,7 @@ mod tests {
         let (sender, input) = mpsc::channel();
         let now = Rc::new(Cell::new(Instant::now()));
         let channel = (&sender, &input);
-        let (_, printed, _) = connect(&mut ran.parts, channel, &now, Vec::new(), false);
+        let (_, printed, _) = connect(&mut ran.station, channel, &now, Vec::new(), false);
         assert!(!printed.contains("cancelled"), "nothing is left: {printed}");
     }
 }

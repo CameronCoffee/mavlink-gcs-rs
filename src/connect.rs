@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fleet::host_and_port;
-use crate::station::{Input, Parts, run};
+use crate::station::{Input, Station};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -51,11 +51,11 @@ impl Failures {
     }
 }
 
-/// Returns when asked to quit, or if writing to `out` fails. The parts outlive any one connection.
+/// Returns when asked to quit, or if writing to `out` fails. The station outlives any one connection.
 pub fn serve_forever(
     host: &str,
     port: u16,
-    parts: &mut Parts,
+    station: &mut Station,
     input: &Receiver<Input>,
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -77,7 +77,7 @@ pub fn serve_forever(
             if !failures.keeps_connecting() {
                 writeln!(out, "TCP connected")?;
             }
-            run(Box::new(stream), parts, input, Instant::now, out)
+            station.run(Box::new(stream), input, Instant::now, out)
         });
         match served {
             Ok(()) => return Ok(()), // asked to quit

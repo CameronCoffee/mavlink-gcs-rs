@@ -8,7 +8,7 @@ use crate::connect::serve_forever;
 use crate::console::LineWriter;
 use crate::fleet::VehicleAddress;
 use crate::flight_log::{FlightLog, stamped, write_record};
-use crate::station::{Input, Parts};
+use crate::station::{Input, Station};
 use crate::vehicle::{Vehicle, VehicleState};
 
 /// The station reports ten times a second, so this much silence means it can't be relied on.
@@ -112,13 +112,13 @@ pub fn spawn_station(
     let port = address.port;
 
     thread::spawn(move || {
-        let mut parts = Parts {
+        let mut station = Station {
             vehicle: make_vehicle(),
             on_state: Some(Box::new(on_state)),
         };
         let mut out = LineWriter::new(on_line);
         // Writing to `out` can't fail, so this never returns.
-        let _ = serve_forever(&host, port, &mut parts, &input, &mut out);
+        let _ = serve_forever(&host, port, &mut station, &input, &mut out);
     });
     commands
 }
@@ -137,7 +137,7 @@ mod tests {
 
     const PATIENCE: Duration = Duration::from_secs(5);
 
-    struct Station {
+    struct Connected {
         commands: Sender<Input>,
         lines: Receiver<String>,
         states: Receiver<bool>,
@@ -146,7 +146,7 @@ mod tests {
     }
 
     /// A station connected to a port on this machine where nothing is ever said.
-    fn connected_station(name: &str) -> Station {
+    fn connected_station(name: &str) -> Connected {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let address = VehicleAddress {
             name: name.to_string(),
@@ -166,7 +166,7 @@ mod tests {
             },
         );
         let (connection, _) = listener.accept().expect("the station connects");
-        Station {
+        Connected {
             commands,
             lines,
             states,
@@ -174,7 +174,7 @@ mod tests {
         }
     }
 
-    impl Station {
+    impl Connected {
         /// Every line up to and including this one.
         fn lines_until(&self, last: &str) -> Vec<String> {
             let mut seen = Vec::new();

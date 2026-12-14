@@ -69,7 +69,7 @@ package "running a station" {
     write_record(log, time, name, line)
   }
   class connect <<module>> {
-    +serve_forever(host, port, parts, input, out)
+    +serve_forever(host, port, station, input, out)
     connect(host, port) : TcpStream
   }
   class console <<module>> {
@@ -82,17 +82,16 @@ package "running a station" {
 }
 
 package "station" {
-  class station <<module>> {
-    +run(stream, parts, input, clock, out)
-  }
   enum Input <<enum>> {
     Request
     Message
     Quit
   }
-  class Parts {
+  class Station {
     +vehicle : Box<dyn Vehicle>
     +on_state : Option<StateObserver>
+    --
+    +run(stream, input, clock, out)
   }
 }
 
@@ -253,7 +252,7 @@ bin_gui ..> StationHandle : 1. spawn
 bin_gui ..> GcsApp : 2. new(stations)
 StationHandle ..> worker : 3. spawn_station
 worker ..> connect : 4. on a new thread:\nserve_forever
-connect ..> station : 5. connects TCP,\nthen run
+connect ..> Station : 5. connects TCP,\nthen run
 console_main ..> connect : serve_forever
 
 ' Windows
@@ -266,17 +265,16 @@ VehiclePanel o-- Snapshot : latest
 VehiclePanel ..> console : typed box
 StationHandle *-- VehicleAddress
 StationHandle ..> flight_log : each line
-worker ..> Parts : its thread owns one
+worker ..> Station : its thread owns one
 console ..> Input : makes
-station ..> Input : receives
-station ..> Parts : drives
+Station ..> Input : receives
 Input ..> Request
 Request ..> Command
 Request ..> Movement
 Request ..> MissionRequest
 
 ' The boundary
-Parts *-- "1" Vehicle
+Station *-- "1" Vehicle
 Vehicle ..> ByteStream
 Vehicle ..> Command
 Vehicle ..> Movement
