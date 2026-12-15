@@ -61,7 +61,7 @@ package "running a station" {
     +host : String
     +port : u16
   }
-  class worker <<module>> {
+  class station_thread <<module>> {
     +spawn_station(address, make_vehicle, on_state, on_line) : Sender<Input>
   }
   class flight_log <<module>> {
@@ -250,8 +250,8 @@ package "ardupilot  (all the MAVLink)" {
 ' Starting up and connecting
 bin_gui ..> StationHandle : 1. spawn
 bin_gui ..> GcsApp : 2. new(stations)
-StationHandle ..> worker : 3. spawn_station
-worker ..> connect : 4. on a new thread:\nserve_forever
+StationHandle ..> station_thread : 3. spawn_station
+station_thread ..> connect : 4. on a new thread:\nserve_forever
 connect ..> Station : 5. connects TCP,\nthen run
 console_main ..> connect : serve_forever
 
@@ -265,7 +265,7 @@ VehiclePanel o-- Snapshot : latest
 VehiclePanel ..> console : typed box
 StationHandle *-- VehicleAddress
 StationHandle ..> flight_log : each line
-worker ..> Station : its thread owns one
+station_thread ..> Station : its thread owns one
 console ..> Input : makes
 Station ..> Input : receives
 Input ..> Request

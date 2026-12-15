@@ -16,8 +16,8 @@ use mavlink_gcs::ardupilot::make_vehicle;
 use mavlink_gcs::console::parse_line;
 use mavlink_gcs::fleet::parse_fleet;
 use mavlink_gcs::station::Input;
+use mavlink_gcs::station_thread::spawn_station;
 use mavlink_gcs::vehicle::{FlightMode, VehicleState};
-use mavlink_gcs::worker::spawn_station;
 
 /// Long enough for a fresh simulator to get a GPS fix and pass its arming checks.
 const START_UP: Duration = Duration::from_secs(180);

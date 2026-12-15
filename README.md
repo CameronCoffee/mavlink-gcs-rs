@@ -146,7 +146,7 @@ protocol could be added beside MAVLink without changing them.
 | `src/station.rs` | passes requests to a vehicle and prints what comes of them (stream, clock, input and output passed in) |
 | `src/console.rs` | arguments, typed commands, and when to print the status line |
 | `src/connect.rs` | TCP connection, clock and the retry loop |
-| `src/worker.rs` | runs one vehicle's station on its own thread, and the handle the window holds it by |
+| `src/station_thread.rs` | runs one vehicle's station on its own thread, and the handle the window holds it by |
 | `src/flight_log.rs` | the `--log` record and its time stamps |
 | `src/main.rs` | the console program: keyboard in, text out |
 | `src/fleet.rs` | the named vehicles given on the window program's command line |

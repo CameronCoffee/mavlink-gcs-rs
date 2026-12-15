@@ -1,6 +1,6 @@
 //! The egui windows for the ground station, built only with the `gui` feature: one per vehicle.
 //!
-//! Each vehicle has its own station, on its own thread (see `worker`), which runs exactly as it
+//! Each vehicle has its own station, on its own thread (see `station_thread`), which runs exactly as it
 //! does for the console. The stations are started by the caller: each window sends its station
 //! requests, and gets back the text it prints and a copy of the vehicle state ten times a second. The buttons build requests directly; only the text box
 //! goes through the console's parser. Nothing is shared between vehicles.
@@ -16,11 +16,11 @@ use crate::console::{go_to_point, parse_line};
 use crate::fleet::{VehicleAddress, host_and_port};
 use crate::flight_log::stamped;
 use crate::station::Input;
+use crate::station_thread::{Snapshot, StationHandle};
 use crate::vehicle::{
     Command, Direction, FlightMode, MOVE_SECONDS, MOVE_SPEED_MPS, MissionRequest, Movement,
     OutOfRange, Request, TAKEOFF_ALTITUDE_M, VehicleState,
 };
-use crate::worker::{Snapshot, StationHandle};
 
 const LOG_LINES: usize = 500;
 /// How often a window looks at the age of what it shows, when nothing else repaints it.
