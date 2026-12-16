@@ -12,7 +12,7 @@ use mavlink_gcs::ardupilot::make_vehicle;
 use mavlink_gcs::fleet::parse_fleet;
 use mavlink_gcs::flight_log::FlightLog;
 use mavlink_gcs::gui::{GcsApp, WINDOW_SIZE, viewport_for, window_title};
-use mavlink_gcs::worker::StationHandle;
+use mavlink_gcs::station_thread::StationHandle;
 
 fn main() -> eframe::Result {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
